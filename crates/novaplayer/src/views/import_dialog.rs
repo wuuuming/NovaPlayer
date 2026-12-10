@@ -119,12 +119,18 @@ pub fn close_import_dialog(v: &mut Views, ui: &mut Ui) {
     v.import.set_pick(None);
 }
 
-/// The dialog list's wheel scroll: a notch moves 48 dips, and the rows glide there as every
-/// scroll does.
-pub(crate) fn wheel_import(v: &mut Views, ui: &mut Ui, dy: f32) {
-    let Some((total, view)) = import_extent(v, ui) else { return };
-    v.import.scroll.wheel(dy, ui.now(), 0.0, (total - view).max(0.0), crate::views::SCROLL);
-    scroll_import(v, ui, total, view);
+/// A wheel or a finger over the dialog's list scrolls it (`Scroller`). False when the event is
+/// not the list's scroll.
+pub(crate) fn import_scroll_event(v: &mut Views, ui: &mut Ui, ev: &Event) -> bool {
+    let list = v.id("import-list");
+    if !novaui::widgets::scroll::concerns(ev, list, None) {
+        return false;
+    }
+    if let Some((total, view)) = import_extent(v, ui) {
+        v.import.scroll.event(ui, list, None, (0.0, (total - view).max(0.0)), ev);
+        scroll_import(v, ui, total, view);
+    }
+    true
 }
 
 /// The import list's rows where their glide is now, while it moves (each presentation).
@@ -147,7 +153,7 @@ fn import_extent(v: &Views, ui: &Ui) -> Option<(f32, f32)> {
 /// rows standing where the glide is now; a frame follows while it moves.
 fn scroll_import(v: &mut Views, ui: &mut Ui, total: f32, view: f32) {
     let now = ui.now();
-    v.import.scroll.hold(0.0, (total - view).max(0.0), now, crate::views::SCROLL);
+    v.import.scroll.keep(0.0, (total - view).max(0.0), now);
     if !v.import.scroll.done(now) {
         v.menus.clock.frame();
     }
@@ -161,8 +167,8 @@ fn scroll_import(v: &mut Views, ui: &mut Ui, total: f32, view: f32) {
 pub struct ImportDialog {
     /// What the dialog offers.
     pub pick: Option<ImportPick>,
-    /// The dialog list's scroll offset (dips), gliding as every scroll does.
-    pub scroll: novaui::anim::Glide,
+    /// The dialog list's scroll (dips), as everything scrolls.
+    pub scroll: novaui::widgets::scroll::Scroller,
 }
 
 impl ImportDialog {

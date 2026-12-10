@@ -173,11 +173,13 @@ impl SidePanel {
             if let Some(top) = self.restore_top.take() {
                 self.scroll = top * rh;
                 self.target = self.scroll;
-                self.glide.jump(self.scroll);
+                self.scroller.jump(self.scroll);
                 self.glided = self.scroll;
             }
         }
-        if self.queue_rail.grabbed() {
+        // A hand on the rail has the list: it stands where the rail holds it.
+        if self.scroller.rail_step(ui.now(), (0.0, reach)) {
+            self.took_scroll(ui.now());
             self.follow_current = false;
             self.last_pos = q.pos;
         }
@@ -215,7 +217,7 @@ impl SidePanel {
             if self.listed_narrow.is_some() {
                 self.scroll = goal;
                 self.target = goal;
-                self.glide.jump(goal);
+                self.scroller.jump(goal);
                 self.easing = false;
 
                 let searching = shown.as_ref().is_some_and(|n| n.ranked() && n.is_search());
@@ -246,22 +248,22 @@ impl SidePanel {
             // from where the glide is now, at the speed it moves (quick notches, one motion; the
             // frame of the notch moves too). Only a list put somewhere else since the glide last
             // stood it (a drag's edge, a reveal) starts afresh from there.
-            if (self.glide.target() - goal).abs() > 0.5 || self.glide.done(now) {
+            if (self.scroller.target() - goal).abs() > 0.5 || self.scroller.done(now) {
                 if (self.scroll - self.glided).abs() > 0.5 {
-                    self.glide.jump(self.scroll);
+                    self.scroller.jump(self.scroll);
                 }
-                self.glide.to(goal, now, crate::views::SCROLL);
+                self.scroller.to(ui, list, goal);
             }
-            self.scroll = self.glide.at(now);
+            self.scroll = self.scroller.at(now);
             self.glided = self.scroll;
             self.easing = true;
-            if self.glide.done(now) {
+            if self.scroller.done(now) {
                 self.scroll = goal;
             }
             self.clock.frame();
         } else {
             self.easing = false;
-            self.glide.jump(goal);
+            self.scroller.jump(goal);
             self.scroll = goal;
         }
         // Kept (`kept_top`): where the whole list stands once it rests, not a search's rows.
@@ -629,7 +631,7 @@ impl SidePanel {
         }
         let _ = doc;
         self.auto = Some(Autoscroll { anchor: y, pointer: y, dragged: false, latched: false, last: ui.now() });
-        self.glide.jump(self.scroll);
+        self.scroller.jump(self.scroll);
         self.easing = false;
         self.follow_current = false;
         ui.set_cursor_override(Some(novaui::Cursor::ScrollNS));
@@ -692,15 +694,47 @@ impl SidePanel {
         self.last_tick
     }
 
-    /// A wheel notch over the queue; one ends an autoscroll first, as a press does.
-    pub fn wheel_queue(&mut self, dy: f32, q: &Queue, ui: &mut Ui, doc: &Doc) {
+    /// A wheel or a finger over the queue, or a hand on its rail: the list scrolls
+    /// (`Scroller`). It ends an autoscroll first, as a press does. False when the event is not
+    /// the queue's scroll.
+    pub fn queue_event(&mut self, ui: &mut Ui, doc: &Doc, q: &Queue, ev: &Event) -> bool {
+        let (list, rail) = (doc.id("q-list"), Some(doc.id("queue-rail")));
+        if !novaui::widgets::scroll::concerns(ev, list, rail) {
+            return false;
+        }
         self.autoscroll_stop(ui);
         let (_, reach) = self.queue_extent(q, ui, doc);
-        // Quick notches the same way build speed (`Glide::notch`).
-        let by = self.glide.notch(dy, ui.now(), crate::views::SCROLL);
-        self.target = (self.target.min(reach) - by).clamp(0.0, reach);
-        self.easing = true;
-        self.follow_current = false;
+        // The scroller takes the list up where it stands and is wanted: something else may have
+        // put it there since (a restore, a reveal, a carried row at an end).
+        if (self.scroll - self.glided).abs() > 0.5 {
+            self.scroller.jump(self.scroll);
+        }
+        let goal = self.target.clamp(0.0, reach);
+        if (self.scroller.target() - goal).abs() > 0.5 {
+            self.scroller.to(ui, list, goal);
+        }
+        self.scroller.event(ui, list, rail, (0.0, reach), ev);
+        self.took_scroll(ui.now());
+        // A finger only resting on the list, a press on the rail not yet moved: the list still
+        // follows the playing song.
+        let rests = matches!(
+            ev,
+            Event::Scroll { phase: novaui::Scroll::Hold, .. } | Event::Press { .. } | Event::DragCancel { .. }
+        );
+        if !rests {
+            self.follow_current = false;
+        }
+        self.clock.frame();
+        true
+    }
+
+    /// The list stands and heads where its scroller does at `now` (after an event of its own,
+    /// or a hand on its rail).
+    fn took_scroll(&mut self, now: f64) {
+        self.scroll = self.scroller.at(now);
+        self.glided = self.scroll;
+        self.target = self.scroller.target();
+        self.easing = !self.scroller.done(now);
     }
 
     /// Scrolls the list so the row at `place` is whole in view (the keyboard focus came to it), as
@@ -793,72 +827,14 @@ impl SidePanel {
         }
     }
 
-    pub fn rail_event(&mut self, ui: &mut Ui, doc: &Doc, q: &Queue, event: &Event) -> bool {
-        let (id, y, kind) = match *event {
-            Event::Press { id, y, .. } => (id, y, 0),
-            Event::Drag { id, y, .. } => (id, y, 1),
-            Event::DragEnd { id, y, .. } => (id, y, 2),
-            Event::DragCancel { id } => (id, 0, 3),
-            Event::Wheel { id, dy } => {
-                if id == doc.id("queue-rail") {
-                    self.wheel_queue(dy, q, ui, doc);
-                    return true;
-                }
-                if id == doc.id("lyrics-rail") {
-                    self.wheel_lyrics(dy, ui.now());
-                    return true;
-                }
-                return false;
-            }
-            _ => return false,
-        };
-        let queue = id == doc.id("queue-rail");
-        if !queue && id != doc.id("lyrics-rail") {
-            return false;
-        }
-        let y = (y - ui.tree.rect(id).y) as f32 / ui.scale();
-        let rail = if queue { &mut self.queue_rail } else { &mut self.lyrics_rail };
-        let offset = match kind {
-            0 => {
-                rail.press(y);
-                None
-            }
-            1 => rail.drag(y),
-            2 => rail.release(y),
-            _ => {
-                rail.cancel();
-                None
-            }
-        };
-        if let Some(offset) = offset {
-            if queue {
-                self.target = offset;
-                if kind == 1 || self.queue_rail.grabbed() {
-                    // A dragged thumb carries the list with it (WinUI's ScrollBar thumb).
-                    self.scroll = offset;
-                    self.glide.jump(offset);
-                    self.easing = false;
-                } else {
-                    // A press on the track pages, animated as a wheel notch is.
-                    self.easing = true;
-                }
-                self.follow_current = false;
-            } else if kind == 1 || self.lyrics_rail.grabbed() {
-                self.browse_glide.jump(offset - self.lyric_scroll);
-            } else {
-                // A press on the track pages, as a wheel notch glides.
-                self.browse_glide.to(offset - self.lyric_scroll, ui.now(), crate::views::SCROLL);
-            }
-        }
-        if !queue {
-            self.browse_until = ui.now() + BROWSE_SECS;
-            self.clock.at(self.browse_until);
-        }
-        true
+    /// The side panel's scrolls (the queue, the lyrics, the song's details): true when `ev` was
+    /// one of theirs.
+    pub fn scroll_event(&mut self, ui: &mut Ui, doc: &Doc, q: &Queue, ev: &Event) -> bool {
+        self.queue_event(ui, doc, q, ev) || self.lyrics_event(ui, doc, ev) || self.info_event(ui, doc, ev)
     }
 
     pub(super) fn sync_rails(&mut self, ui: &mut Ui, doc: &Doc) {
-        use novaui::widgets::scroll::{Parts, Range};
+        use novaui::widgets::scroll::Parts;
         let skin = crate::views::rail_skin(doc);
         let parts = |name: &str| Parts {
             root: doc.id(name),
@@ -868,10 +844,16 @@ impl SidePanel {
         let showing = self.shown.open && !self.shown.info_up;
         let h = doc.num("queue_view_h");
         let content = self.positions.len() as f32 * self.row_h();
-        let wake = self.queue_rail.sync(
+        // The rail shows where the list stands (another may have put it there).
+        if (self.scroll - self.scroller.at(ui.now())).abs() > 0.5 {
+            self.scroller.jump(self.scroll);
+            self.glided = self.scroll;
+        }
+        let wake = self.scroller.sync_rail(
             ui,
             parts("queue-rail"),
-            Range { viewport: h, content, offset: self.scroll },
+            h,
+            (0.0, (content - h).max(0.0)),
             skin,
             showing && self.shown.page == Page::Queue,
             self.open_amount,
@@ -879,10 +861,11 @@ impl SidePanel {
         self.rail_wake(ui, wake);
         let h = doc.num("panel_h");
         let last = self.anchors.last().copied().unwrap_or(0.0);
-        let wake = self.lyrics_rail.sync(
+        let wake = self.browse_scroll.sync_rail(
             ui,
             parts("lyrics-rail"),
-            Range { viewport: h, content: h + last, offset: self.lyric_scroll + self.browse },
+            h,
+            (-self.lyric_scroll, last - self.lyric_scroll),
             skin,
             showing && self.shown.page == Page::Lyrics && self.heights.iter().sum::<f32>() > h,
             self.open_amount,

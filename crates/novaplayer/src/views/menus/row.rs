@@ -42,8 +42,7 @@ pub(crate) fn open_row_menu(v: &mut Views, ui: &mut Ui, m: &Models, place: usize
         true,
         "rm-info",
     );
-    let s = ui.scale();
-    show(v, ui, Place::at(x as f32 / s, y as f32 / s), None);
+    show(v, ui, context_place(ui, x, y), None);
 }
 
 /// The chosen rows' menu (multi-select): how many are chosen, then 添加到 › and 移动到 › (a
@@ -65,8 +64,7 @@ pub(crate) fn open_selection_menu(v: &mut Views, ui: &mut Ui, m: &Models, x: i32
         }
     }
     let _ = item(v, ui, menu, Icon::Delete, &ui.t("menu.remove", &[]), "", Some(Command::RemoveSel), movable, "sm-del");
-    let s = ui.scale();
-    show(v, ui, Place::at(x as f32 / s, y as f32 / s), None);
+    show(v, ui, context_place(ui, x, y), None);
 }
 
 /// 删除's first press: it says what the second does, lit.

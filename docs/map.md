@@ -172,7 +172,7 @@ makes them.
 | `plugins/prefetch.rs` | online thumbnails for the shown list |
 | `views/present.rs` | `init_view`, `present`, `relabel`, `after_layout_phase`, the search box |
 | `views/layout.rs` | the layout's state bindings, the title's line count, `Scale` |
-| `views/input.rs` | events to commands, drags, wheels, keys |
+| `views/input.rs` | events to commands: each scroller's own first (`scroll_event`), then clicks, drags, menus (a secondary press, a finger held still), keys |
 | `views/transport.rs` | the control bar (`FrameIn` from `views/present.rs`), the timed reveal over the artwork, the volume tip |
 | `views/now_playing.rs` | artwork slots and crossfade, the words' two blocks, the backdrop effect (its GPU program `views/field.wgsl`, compiled by build.rs) |
 | `views/side_panel/` | `SidePanel`: open/close and page turns (`mod.rs`), the queue's rows, scroll, drag, rails (`queue.rs`), multi-select (`select.rs`: the chosen songs, Shift's range, a sweep), lyric groups, styles, layers (`lyrics.rs`), the info page (`info.rs`) |

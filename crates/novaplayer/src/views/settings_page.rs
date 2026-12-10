@@ -74,7 +74,7 @@ pub struct SettingsPage {
     at_rest: bool,
     pub clock: novaui::Clock,
     /// How far the page is scrolled (dips from its top), gliding as every scroll does.
-    scroll: novaui::anim::Glide,
+    scroll: novaui::widgets::scroll::Scroller,
     pub level: Level,
     /// The breadcrumb's segments, the page first, and as built: for this level, at this width (px).
     trail: Vec<(String, Level)>,
@@ -200,11 +200,17 @@ impl SettingsPage {
         ui.tree.set_visible(page, self.amount > 0.0);
     }
 
-    /// The wheel over the page (positive: the content moves up).
-    pub fn wheel(&mut self, ui: &mut Ui, doc: &mut Doc, dy: f32) {
+    /// A wheel or a finger over the page scrolls it (`Scroller`). False when the event is not
+    /// the page's scroll.
+    pub fn scroll_event(&mut self, ui: &mut Ui, doc: &mut Doc, ev: &Event) -> bool {
+        let page = doc.id("settings-page");
+        if !novaui::widgets::scroll::concerns(ev, page, None) {
+            return false;
+        }
         let reach = self.reach(ui, doc);
-        self.scroll.wheel(dy, ui.now(), 0.0, reach, crate::views::SCROLL);
+        self.scroll.event(ui, page, None, (0.0, reach), ev);
         self.place(ui, doc);
+        true
     }
 
     /// Scrolls the page so `id` (an element on it) is in view: the keyboard focus came to it, or
@@ -226,7 +232,7 @@ impl SettingsPage {
             return;
         };
         let reach = self.reach(ui, doc);
-        self.scroll.to(to.clamp(0.0, reach), ui.now(), crate::views::SCROLL);
+        self.scroll.to(ui, page, to.clamp(0.0, reach));
         self.place(ui, doc);
     }
 
@@ -242,7 +248,7 @@ impl SettingsPage {
     pub fn place(&mut self, ui: &mut Ui, doc: &mut Doc) {
         let body = doc.id("settings-body");
         let (now, reach) = (ui.now(), self.reach(ui, doc));
-        self.scroll.hold(0.0, reach, now, crate::views::SCROLL);
+        self.scroll.keep(0.0, reach, now);
         if !self.scroll.done(now) {
             self.clock.frame();
         }

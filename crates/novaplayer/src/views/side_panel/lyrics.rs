@@ -213,9 +213,9 @@ impl SidePanel {
         self.leaving = None;
         self.lyric_started = false;
         self.lyric_active = false;
-        self.lyrics_rail.cancel();
+        self.browse_scroll.let_go();
         self.browse = 0.0;
-        self.browse_glide.jump(0.0);
+        self.browse_scroll.jump(0.0);
         // A song without lyrics (or whose lyrics are still on their way: a song's face lands
         // first without them) shows the queue; the lyrics page comes back when lyrics come,
         // unless another page was chosen meanwhile.
@@ -379,11 +379,27 @@ impl SidePanel {
             .collect();
     }
 
-    pub fn wheel_lyrics(&mut self, dy: f32, now: f64) {
+    /// How far the lyrics are browsed from the sung line: back to the first line, on to the last.
+    pub(super) fn browse_reach(&self) -> (f32, f32) {
         let last = self.anchors.last().copied().unwrap_or(0.0);
-        let (lo, hi) = (-self.lyric_scroll, last - self.lyric_scroll);
-        self.browse_glide.wheel(dy, now, lo, hi, crate::views::SCROLL);
-        self.browse_until = now + BROWSE_SECS;
+        (-self.lyric_scroll, last - self.lyric_scroll)
+    }
+
+    /// A wheel or a finger over the lyrics, or a hand on their rail: they are browsed
+    /// (`Scroller`), away from the sung line, and go back to it once left alone. False when the
+    /// event is not the lyrics' scroll.
+    pub fn lyrics_event(&mut self, ui: &mut Ui, doc: &Doc, ev: &Event) -> bool {
+        let (pane, rail) = (doc.id("lyrics-pane"), Some(doc.id("lyrics-rail")));
+        if !novaui::widgets::scroll::concerns(ev, pane, rail) {
+            return false;
+        }
+        let now = ui.now();
+        self.browse_scroll.event(ui, pane, rail, self.browse_reach(), ev);
+        // A flung page is still being browsed while it runs on.
+        let flung = if matches!(ev, Event::Scroll { .. }) { self.browse_scroll.left(now) } else { 0.0 };
+        self.browse_until = now + flung + BROWSE_SECS;
+        self.clock.frame();
+        true
     }
 
     pub fn lyric_at(&self, g: usize) -> Option<Duration> {

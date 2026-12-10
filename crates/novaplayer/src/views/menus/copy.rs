@@ -16,8 +16,7 @@ pub(crate) fn open_words_menu(v: &mut Views, ui: &mut Ui, x: i32, y: i32) {
     {
         let _ = v.doc.instantiate(ui, row, None, "MenuChevron", &[], "wm-copy.more");
     }
-    let s = ui.scale();
-    show(v, ui, Place::at(x as f32 / s, y as f32 / s), None);
+    show(v, ui, context_place(ui, x, y), None);
 }
 
 /// Beside 复制: the title, the artist, the album, the title with the artist; those the song
@@ -73,6 +72,5 @@ pub(crate) fn open_lyric_menu(v: &mut Views, ui: &mut Ui, group: usize, x: i32, 
         true,
         "lm-all",
     );
-    let s = ui.scale();
-    show(v, ui, Place::at(x as f32 / s, y as f32 / s), None);
+    show(v, ui, context_place(ui, x, y), None);
 }

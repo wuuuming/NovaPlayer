@@ -324,7 +324,7 @@ style accent-btn { height: 32 * text_scale; padding: 0, 12 * text_scale; radius:
 // the bottom, and reaches 8 dips past the side panel's left edge so the covers line up with the heading.
 component QueueRow(title, by) {
   Row #row { role: list-item; position: absolute; left: 0; right: 0; top: 0; height: 60 * text_scale; padding: 0, 8 * text_scale, 0, 8 * text_scale;
-             gap: 16 * text_scale; hover-events: true; hit: true; radius: 4 * text_scale; bg-hover: wash-hover; bg-lit: row-current; cursor: hand;
+             gap: 16 * text_scale; hover-events: true; touch-drag: none; hit: true; radius: 4 * text_scale; bg-hover: wash-hover; bg-lit: row-current; cursor: hand;
     Image #thumb { width: 48 * text_scale; height: 48 * text_scale; radius: 4 * text_scale; bg: wash-hover; shrink: 0; }
     // basis 0: the room is the row's less the fixed parts, whatever the title's length (a long
     // title once shrank the buttons beside it and moved the length row by row).
@@ -516,7 +516,7 @@ component Toggle(action, on, words) {
 // value and no thumb. The view sets the fill's width (`settings_page::show_slider`, which knows
 // the bar's width: 200).
 component ParamSlider() {
-  Box #bar { width: 200 * text_scale; height: 32 * text_scale; shrink: 0; hit: true; drag-events: true; cursor: hand; justify: center;
+  Box #bar { width: 200 * text_scale; height: 32 * text_scale; shrink: 0; hit: true; drag-events: true; touch-drag: x; cursor: hand; justify: center;
     Box #track { width: 100%; height: 6 * text_scale; radius: 3 * text_scale; bg: bar-empty; }
     Box #fill { left: 0; top: 13 * text_scale; width: 0; height: 6 * text_scale; radius: 3 * text_scale; bg: bar-fill; }
   }
@@ -757,7 +757,7 @@ Stack #root { width: 100%; height: 100%; bg: #202020;
           }
         }
         Text #q-caption { text: $queue-caption; type: body; fg: text-secondary; width: 100%; margin-top: 2 * text_scale; }
-        Box #q-list { role: list; label: @a11y.queue; width: panel_w + 8 * text_scale; margin-left: -8 * text_scale; grow: 1; margin-top: 14 * text_scale; clip: true; wheel-events: true;
+        Box #q-list { role: list; label: @a11y.queue; width: panel_w + 8 * text_scale; margin-left: -8 * text_scale; grow: 1; margin-top: 14 * text_scale; clip: true; wheel-events: true; scroll-events: true;
                 hover-events: true; }
         Column #q-empty { width: 100%; grow: 1; align: center; justify: center; gap: 16; shown: false;
           Text { text: @queue.empty; type: body; fg: text-secondary; }
@@ -767,12 +767,12 @@ Stack #root { width: 100%; height: 100%; bg: #202020;
           }
         }
       }
-      Box #lyrics-pane { left: 0; top: 0; right: 0; bottom: 0; layer: true; opacity: 0; clip: true; wheel-events: true;
+      Box #lyrics-pane { left: 0; top: 0; right: 0; bottom: 0; layer: true; opacity: 0; clip: true; wheel-events: true; scroll-events: true;
         Column #lyrics { left: 0; top: 0; right: 0; }
       }
       // The rows stand in the middle of the side panel's height when they fit, and scroll when not.
       // In one column they stand in the middle of its width too, as the lyrics do.
-      Column #info-pane { left: 0; top: 0; right: 0; bottom: 0; layer: true; opacity: 0; clip: true; wheel-events: true;
+      Column #info-pane { left: 0; top: 0; right: 0; bottom: 0; layer: true; opacity: 0; clip: true; wheel-events: true; scroll-events: true;
                           justify: center; align: two ? start : center;
         Column #info-rows { width: 100%; max-width: 520 * text_scale; shrink: 0;
           Text { text: @info.title; font-size: heading_size; line: heading_size * 28 / 20; weight: 600 - heading_lighten; fg: text-primary; }
@@ -822,7 +822,7 @@ Stack #root { width: 100%; height: 100%; bg: #202020;
   // Not a layer: its cards' material reads the field drawn under it, which a layer's own surface
   // would not hold (it fades element by element).
   Box #settings-page { left: 0; top: titlebar-height; right: 0; bottom: 0; visible: false; opacity: 0;
-                       clip: true; hit: true; wheel-events: true;
+                       clip: true; hit: true; wheel-events: true; scroll-events: true;
     Column #settings-body { position: absolute; left: 0; top: 0; right: 0; align: center; padding: 0, 0, 36 * text_scale, 0;
       Column { width: 100%; max-width: 1000 * text_scale + 72 * text_scale; padding: 0, 36 * text_scale; gap: 4 * text_scale; shrink: 0;
         // The title is a breadcrumb (settings_page.rs builds its segments: Crumb, CrumbHere).
@@ -944,7 +944,7 @@ Stack #root { width: 100%; height: 100%; bg: #202020;
       Text { text: $import-title; type: subtitle; fg: text-primary; grow: 1; shrink: 1; min-width: 0; }
       Text { text: $import-count; type: body; fg: text-secondary; shrink: 0; }
     }
-    Box #import-list { width: 100%; height: 0; clip: true; wheel-events: true;
+    Box #import-list { width: 100%; height: 0; clip: true; wheel-events: true; scroll-events: true;
       Column #import-list-rows { position: absolute; left: 0; top: 0; width: 100%; }
     }
     Row { width: 100%; height: 32 * text_scale; gap: 8 * text_scale; align: center;

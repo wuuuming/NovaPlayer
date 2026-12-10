@@ -120,6 +120,30 @@ pub(crate) fn begin(v: &mut Views, ui: &mut Ui, kind: Kind) -> Id {
     host
 }
 
+/// Context-menu placement at `(x, y)` (physical px): exact pointer point on mouse, or above a
+/// 24×24 dip finger pad on touch so the finger does not cover the first menu item.
+pub(crate) fn context_place(ui: &Ui, x: i32, y: i32) -> Place {
+    let s = ui.scale();
+    let (dx, dy) = (x as f32 / s, y as f32 / s);
+    if ui.is_touch() {
+        Place {
+            anchor: novaui::widgets::flyout::Anchor::Rect {
+                x: (dx - 12.0).max(0.0),
+                y: (dy - 12.0).max(0.0),
+                w: 24.0,
+                h: 24.0,
+            },
+            side: Side::Above,
+            along: Along::Start,
+            gap: 4.0,
+            shift: 0.0,
+            flip: true,
+        }
+    } else {
+        Place::at(dx, dy)
+    }
+}
+
 /// Shows `#flyout` with the rows `begin` was given, placed at `place` once laid out. `anchor`:
 /// the button that opened it (pressed again, it only closes it).
 pub(crate) fn show(v: &mut Views, ui: &mut Ui, place: Place, anchor: Option<Id>) {
@@ -168,18 +192,11 @@ fn rail_parts(v: &Views, n: &str) -> novaui::widgets::scroll::Parts {
     }
 }
 
-/// A press, drag or wheel on a flyout's rail, or a wheel over a flyout.
+/// A wheel or a finger over a flyout, or a hand on its rail: its rows scroll.
 pub(crate) fn flyout_event(v: &mut Views, ui: &mut Ui, ev: &Event) -> bool {
-    let (main, side) = (v.id("flyout"), v.id("plugin-flyout"));
-    if let Event::Wheel { id, dy } = *ev {
-        if id == main || id == side {
-            let fly = if id == main { &mut v.menus.main } else { &mut v.menus.side };
-            fly.wheel(ui, id, dy);
-            return true;
-        }
-    }
-    let (pm, ps) = (rail_parts(v, "flyout"), rail_parts(v, "plugin-flyout"));
-    let hit = v.menus.main.rail_event(ui, main, pm, ev) || v.menus.side.rail_event(ui, side, ps, ev);
+    let (main, main_rail) = (v.id("flyout"), v.id("flyout-rail"));
+    let (side, side_rail) = (v.id("plugin-flyout"), v.id("plugin-flyout-rail"));
+    let hit = v.menus.main.event(ui, main, main_rail, ev) || v.menus.side.event(ui, side, side_rail, ev);
     if hit {
         v.menus.clock.frame();
     }

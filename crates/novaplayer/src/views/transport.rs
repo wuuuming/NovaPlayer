@@ -164,7 +164,7 @@ pub(crate) fn present_way_in(v: &mut Views, ui: &mut Ui, offered: bool) {
     v.transport.last_pointer = ui.pointer();
     let want = if offered
         && !v.side_panel.shown.open
-        && (ui.tree.el(way).hovered() || (over && ui.now() < v.transport.way_in_until))
+        && (ui.tree.el(way).hovered() || ((over || ui.is_touch()) && ui.now() < v.transport.way_in_until))
     {
         1.0
     } else {

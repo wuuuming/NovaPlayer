@@ -136,12 +136,18 @@ impl SidePanel {
         }
     }
 
-    /// A wheel notch over the info page: its rows glide as every scroll does.
-    pub fn wheel_info(&mut self, ui: &Ui, doc: &Doc, dy: f32) {
-        let (_, ph) = ui.tree.size(doc.id("info-pane"));
+    /// A wheel or a finger over the info page: its rows scroll as everything does
+    /// (`Scroller`). False when the event is not the page's scroll.
+    pub fn info_event(&mut self, ui: &mut Ui, doc: &Doc, ev: &Event) -> bool {
+        let pane = doc.id("info-pane");
+        if !novaui::widgets::scroll::concerns(ev, pane, None) {
+            return false;
+        }
+        let (_, ph) = ui.tree.size(pane);
         let (_, rh) = ui.tree.size(doc.id("info-rows"));
-        self.info_scroll.wheel(dy, ui.now(), 0.0, (rh - ph).max(0.0), crate::views::SCROLL);
+        self.info_scroll.event(ui, pane, None, (0.0, (rh - ph).max(0.0)), ev);
         self.clock.frame();
+        true
     }
 
     /// The info page's rows: centred when they fit (the pane's justify), else from the top less
@@ -152,7 +158,7 @@ impl SidePanel {
         let (_, rh) = ui.tree.size(rows);
         let over = (rh - ph).max(0.0);
         let now = ui.now();
-        self.info_scroll.hold(0.0, over, now, crate::views::SCROLL);
+        self.info_scroll.keep(0.0, over, now);
         if !self.info_scroll.done(now) {
             self.clock.frame();
         }

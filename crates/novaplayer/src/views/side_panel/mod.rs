@@ -219,8 +219,8 @@ pub struct SidePanel {
     /// with the list version they are of: made by the first search's worker, shared by the next.
     signatures: Option<(u64, std::sync::Arc<std::sync::OnceLock<Vec<crate::app::query::Signature>>>)>,
     pub scroll: f32,
-    /// The scroll the queue's glide last stood it at: a scroll that differs was put there by
-    /// something else (a drag's edge, a reveal, the autoscroll), and the glide starts from it.
+    /// The scroll the queue's scroller last stood it at: a scroll that differs was put there by
+    /// something else (a drag's edge, a restore, the autoscroll), and its glide starts from it.
     glided: f32,
     target: f32,
     /// The row pitch and list height the scroll was last laid out at: a resize keeps the same
@@ -229,8 +229,9 @@ pub struct SidePanel {
     last_lh: f32,
     /// The list is easing toward a follow target (not a resize's clamp).
     easing: bool,
-    /// The scroll's motion toward the list's goal, and the wheel's speed (`Glide`).
-    glide: novaui::anim::Glide,
+    /// The queue's scroll: its motion toward the list's goal, its rail, and what a wheel, a
+    /// finger and the rail do to it.
+    scroller: novaui::widgets::scroll::Scroller,
     /// Middle-button autoscroll (browsers'): the anchor's y (px), the pointer's, and whether the
     /// button was let go without moving (then it stays on until the next press).
     auto: Option<Autoscroll>,
@@ -259,8 +260,6 @@ pub struct SidePanel {
     /// again at the time, a few times (idx → (when, tries)).
     thumb_retry: std::collections::HashMap<usize, (f64, u8)>,
     last_pos: usize,
-    queue_rail: novaui::widgets::scroll::Scrollbar,
-    lyrics_rail: novaui::widgets::scroll::Scrollbar,
     // lyrics
     lyrics: Option<Lyrics>,
     groups: Vec<GroupEl>,
@@ -284,7 +283,7 @@ pub struct SidePanel {
     /// How far the reader has scrolled the lyrics off the sung line (dips), as shown, and its
     /// glide; it glides back once `browse_until` passes.
     browse: f32,
-    browse_glide: novaui::anim::Glide,
+    browse_scroll: novaui::widgets::scroll::Scroller,
     browse_until: f64,
     lyric_started: bool,
     lyric_active: bool,
@@ -294,7 +293,7 @@ pub struct SidePanel {
     // info
     info_rows: Vec<Id>,
     /// How far the info page is scrolled (dips from its top) when it does not fit.
-    info_scroll: novaui::anim::Glide,
+    info_scroll: novaui::widgets::scroll::Scroller,
     /// The info page's rows (group → label, value), made into elements at present.
     info_groups: Vec<Vec<(&'static str, String)>>,
     info_stale: bool,
@@ -368,7 +367,7 @@ impl SidePanel {
             last_rh: Default::default(),
             last_lh: Default::default(),
             easing: Default::default(),
-            glide: Default::default(),
+            scroller: Default::default(),
             auto: Default::default(),
             listed_version: Default::default(),
             row_gen: Default::default(),
@@ -385,8 +384,6 @@ impl SidePanel {
             albums: Default::default(),
             thumb_retry: Default::default(),
             last_pos: Default::default(),
-            queue_rail: Default::default(),
-            lyrics_rail: Default::default(),
             lyrics: Default::default(),
             groups: Default::default(),
             lyric_style: Default::default(),
@@ -402,7 +399,7 @@ impl SidePanel {
             lyric_scroll_from: Default::default(),
             lyric_motion: novaui::anim::Tween::rest(1.0),
             browse: Default::default(),
-            browse_glide: Default::default(),
+            browse_scroll: Default::default(),
             browse_until: Default::default(),
             lyric_started: Default::default(),
             lyric_active: Default::default(),
@@ -769,7 +766,7 @@ impl SidePanel {
                     self.leaving = None;
                     self.lyric_motion = novaui::anim::Tween::rest(1.0);
                     self.browse = 0.0;
-                    self.browse_glide.jump(0.0);
+                    self.browse_scroll.jump(0.0);
                     self.browse_until = 0.0;
                 } else if current != self.sung {
                     self.leaving = self.sung;
@@ -778,8 +775,8 @@ impl SidePanel {
                         // A clicked line: the lines stand on the new one at once, and what is
                         // seen glides there from where it was (the browse offset carries the
                         // difference back to 0 on the scroll motion, below).
-                        let seen = self.lyric_scroll + self.browse_glide.at(now);
-                        self.browse_glide.jump(seen - target);
+                        let seen = self.lyric_scroll + self.browse_scroll.at(now);
+                        self.browse_scroll.jump(seen - target);
                         self.lyric_scroll = target;
                     }
                     self.lyric_scroll_from = self.lyric_scroll;
@@ -830,16 +827,16 @@ impl SidePanel {
                         self.line_clock.at(now + wait.as_secs_f64() + 0.005);
                     }
                 }
-                if self.lyrics_rail.grabbed() {
-                    self.browse_glide.jump(self.lyrics_rail.offset() - self.lyric_scroll);
+                // A hand on the rail keeps the lyrics where it holds them as the song goes on.
+                if self.browse_scroll.rail_step(now, self.browse_reach()) {
                     self.browse_until = now + BROWSE_SECS;
                 }
                 // Browsing over, the lyrics glide back to the sung line as any scroll moves.
                 if now >= self.browse_until {
-                    self.browse_glide.to(0.0, now, crate::views::SCROLL);
+                    self.browse_scroll.to(ui, pane, 0.0);
                 }
-                self.browse = self.browse_glide.at(now);
-                if !self.browse_glide.done(now) {
+                self.browse = self.browse_scroll.at(now);
+                if !self.browse_scroll.done(now) {
                     self.clock.frame();
                 } else if self.browse != 0.0 {
                     self.clock.at(self.browse_until);

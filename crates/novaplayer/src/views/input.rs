@@ -30,10 +30,11 @@ pub fn handle(p: &mut Player, ui: &mut Ui, ev: Event) {
 }
 
 fn handle_event(p: &mut Player, ui: &mut Ui, ev: Event) {
-    if p.side_panel.rail_event(ui, &p.doc, &p.lists.shown_list, &ev) {
-        return;
-    }
-    if p.views(|v, _| crate::views::menus::flyout_event(v, ui, &ev)) {
+    // What scrolls takes its wheel, its finger and its rail's presses first.
+    if p.side_panel.scroll_event(ui, &p.doc, &p.lists.shown_list, &ev)
+        || p.settings_page.scroll_event(ui, &mut p.doc, &ev)
+        || p.views(|v, _| import_scroll_event(v, ui, &ev) || crate::views::menus::flyout_event(v, ui, &ev))
+    {
         return;
     }
     match ev {
@@ -53,6 +54,9 @@ fn handle_event(p: &mut Player, ui: &mut Ui, ev: Event) {
         // A slider pressed and let go without a drag.
         Event::Click { id, .. } if p.settings_page.dragging == Some(id) => {
             p.views(|v, m| crate::views::settings_page::slid(v, ui, m));
+        }
+        Event::Click { id, action: None } if id == p.id("cover") && ui.is_touch() && !p.side_panel.shown.open => {
+            p.transport.way_in_until = ui.now() + f64::from(p.doc.num("way_in_linger"));
         }
         Event::Click { .. } => {}
         Event::DoubleClick { id, action } => {
@@ -101,19 +105,10 @@ fn handle_event(p: &mut Player, ui: &mut Ui, ev: Event) {
                 // One notch (48 dips) = 5 %: the volume is reachable at any window size.
                 p.set_volume(p.playback.volume + dy / 48.0 * 0.05);
                 p.show_vol_tip(ui);
-            } else if id == p.id("q-list") {
-                let q = &p.lists.shown_list;
-                p.side_panel.wheel_queue(dy, q, ui, &p.doc);
-            } else if id == p.id("lyrics-pane") {
-                p.side_panel.wheel_lyrics(dy, ui.now());
-            } else if id == p.id("info-pane") {
-                p.side_panel.wheel_info(ui, &p.doc, dy);
-            } else if id == p.id("settings-page") {
-                p.settings_page.wheel(ui, &mut p.doc, dy);
-            } else if id == p.id("import-list") {
-                p.views(|v, _| wheel_import(v, ui, dy));
             }
         }
+        // Each scroller took its own above.
+        Event::Scroll { .. } => {}
         Event::Press { id, x, .. } => {
             if id == p.id("track") && !ui.tree.el(id).disabled() {
                 p.transport.scrub = Some(frac_in(ui, id, x));

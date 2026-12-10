@@ -367,6 +367,8 @@ struct Overlay {
     /// The pointer is over the lines or the bar (`hovered`), over the bar itself (`over_bar`).
     hovered: bool,
     over_bar: bool,
+    /// Touch linger deadline (s) keeping the unlocked control bar visible after a tap.
+    touch_until: f64,
     /// What the window was last told: its click-through, and whether the look and hover stood
     /// so (`look`).
     through: Option<bool>,
@@ -388,6 +390,7 @@ impl Overlay {
             coming: None,
             hovered: false,
             over_bar: false,
+            touch_until: 0.0,
             through: None,
             look: None,
         }
@@ -464,10 +467,14 @@ impl Overlay {
             self.through = Some(through);
             ui.window.set_click_through(through);
         }
-        if self.look.as_ref() == Some(&(look.clone(), self.hovered)) {
+        let shown_bar = self.hovered || (!look.locked && ui.now() < self.touch_until);
+        if !look.locked && ui.now() < self.touch_until {
+            self.clock.at(self.touch_until);
+        }
+        if self.look.as_ref() == Some(&(look.clone(), shown_bar)) {
             return;
         }
-        let was = self.look.replace((look.clone(), self.hovered));
+        let was = self.look.replace((look.clone(), shown_bar));
         if was.as_ref().is_none_or(|(l, _)| l != look) {
             self.doc.set(ui, "size", look.size);
             self.doc.set(ui, "colour", look.colour);
@@ -485,11 +492,11 @@ impl Overlay {
         }
         let t = ui.now();
         let on = |b: bool| if b { 1.0 } else { 0.0 };
-        let plate = if self.hovered && look.locked { LOCKED_HOVER } else { 1.0 };
+        let plate = if shown_bar && look.locked { LOCKED_HOVER } else { 1.0 };
         let (b, p, w) = (self.doc.id("bar"), self.doc.id("plate"), self.doc.id("wash"));
-        ui.tree.animate(b, Prop::Opacity, on(self.hovered), HOVER_FADE, Ease::Linear, t);
+        ui.tree.animate(b, Prop::Opacity, on(shown_bar), HOVER_FADE, Ease::Linear, t);
         ui.tree.animate(p, Prop::Opacity, plate, HOVER_FADE, Ease::Linear, t);
-        ui.tree.animate(w, Prop::Opacity, on(self.hovered && !look.locked), HOVER_FADE, Ease::Linear, t);
+        ui.tree.animate(w, Prop::Opacity, on(shown_bar && !look.locked), HOVER_FADE, Ease::Linear, t);
     }
 
     /// The play button shows what a press does.
@@ -562,6 +569,9 @@ impl App for Overlay {
             }
             Event::Click { action: Some(a), .. } => {
                 let size = self.now.look.as_ref().map_or(SIZES[0] as f32, |l| l.size);
+                if ui.is_touch() {
+                    self.touch_until = if a.name == "lock" || a.name == "set" { 0.0 } else { ui.now() + 3.0 };
+                }
                 match a.name.as_str() {
                     "lock" => {
                         let locked = self.now.look.as_ref().is_some_and(|l| l.locked);
@@ -573,6 +583,11 @@ impl App for Overlay {
                         }
                     }
                     _ => self.tell(a.to_string()),
+                }
+            }
+            Event::Click { action: None, .. } if ui.is_touch() => {
+                if self.now.look.as_ref().is_some_and(|l| !l.locked) {
+                    self.touch_until = if ui.now() < self.touch_until { 0.0 } else { ui.now() + 3.0 };
                 }
             }
             Event::Hover { id, on } if id == self.doc.id("content") => self.hovered = on,
