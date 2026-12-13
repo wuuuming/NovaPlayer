@@ -22,7 +22,7 @@ image = { version = "=0.25.10", default-features = false, features = ["jpeg", "p
 miniz_oxide = "=0.8.9"
 
 novaplayer-plugin-protocol = { path = "../plugin-protocol" }
-player-core = { git = "https://github.com/wuuuming/Player-Core.git", rev = "a687e9dcd0f5191b3fcc18194d1a94e4a4fed5d7" }
+player-core = { git = "https://github.com/wuuuming/Player-Core.git", rev = "dbbe0ac9594801e43fcd83803b839e2b907cd73f" }
 
 [target.'cfg(windows)'.dependencies]
 # A plugin's cover fetched over http(s) (the plugin kit's version): Windows' own TLS (SChannel)
@@ -46,7 +46,7 @@ novaui-shaders = { git = "https://github.com/wuuuming/NovaUI.git", rev = "fc8481
 # Headless drivers (screenshots, increment audits) draw through `novaui::backend`.
 novaui = { git = "https://github.com/wuuuming/NovaUI.git", rev = "fc8481eb4998ccfe411544343545336a4381a04a", features = ["backend"] }
 # Tests play on player-core's null output (no device).
-player-core = { git = "https://github.com/wuuuming/Player-Core.git", rev = "a687e9dcd0f5191b3fcc18194d1a94e4a4fed5d7", features = ["test-support"] }
+player-core = { git = "https://github.com/wuuuming/Player-Core.git", rev = "dbbe0ac9594801e43fcd83803b839e2b907cd73f", features = ["test-support"] }
 
 [lints]
 workspace = true
