@@ -1528,7 +1528,7 @@ source = "git+https://github.com/wuuuming/NovaUI.git?rev=fc8481eb4998ccfe4115443
 
 [[package]]
 name = "novaplayer"
-version = "0.0.15"
+version = "0.0.16"
 dependencies = [
  "image",
  "miniz_oxide 0.8.9",
