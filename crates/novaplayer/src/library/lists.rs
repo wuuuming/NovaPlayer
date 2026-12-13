@@ -175,6 +175,11 @@ impl Player {
         self.lists.warmed = self.lists.list_version;
         let q = &self.lists.shown_list;
         let n = q.list.order.len();
+        // Every song unread means none is probed yet: clear the previous list's queue in O(1).
+        if self.lists.tag_fill == Some((self.lists.list_version, q.list.songs.len())) && !q.list.songs.is_empty() {
+            crate::library::index::warm(Vec::new());
+            return;
+        }
         let from = q.pos.min(n);
         let songs = (0..n)
             .map(|k| (from + k) % n)
@@ -389,13 +394,16 @@ impl Player {
         staged.adopt(list, Some(id));
         staged.append(songs);
         staged.carry_round(old.as_ref(), mode);
-        let mut l = staged.list.clone();
+        let mut l = staged.list;
         l.keep_mode(staged.order_mode);
-        l.current = staged.list.order.first().copied().unwrap_or(0);
+        l.current = l.order.first().copied().unwrap_or(0);
         match after {
             After::Added { missing } => {
                 self.show_list(ui, l, id, Duration::ZERO, true);
-                self.added(ui, missing);
+                if missing > 0 {
+                    self.toast(ui, ui.t("toast.missing-skipped", &[("n", &missing.to_string())]));
+                }
+                self.schedule_save();
             }
             After::Imported { unavailable } => {
                 self.lists.store.rename(id, &name);

@@ -729,6 +729,15 @@ pub fn parse_m3u8(text: &str, dir: Option<&Path>) -> M3u {
     let (mut songs, mut missing, mut name) = (Vec::new(), 0, None);
     let mut info: Option<(Option<Duration>, String)> = None;
     let (mut album, mut artist): (Option<String>, Option<String>) = (None, None);
+    let mut seen: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
+    let mut exists = |p: &Path| {
+        if let Some(&ok) = seen.get(p) {
+            return ok;
+        }
+        let ok = p.exists();
+        seen.insert(p.to_path_buf(), ok);
+        ok
+    };
     for line in text.trim_start_matches('\u{FEFF}').lines() {
         let l = line.trim();
         if l.is_empty() {
@@ -758,7 +767,7 @@ pub fn parse_m3u8(text: &str, dir: Option<&Path>) -> M3u {
         let (alb, art) = (album.take(), artist.take());
         let path = if let Some(f) = l.strip_prefix("file:///") {
             let p = PathBuf::from(f.replace("%20", " "));
-            if !p.exists() {
+            if !exists(&p) {
                 missing += 1;
                 info = None;
                 continue;
@@ -769,7 +778,7 @@ pub fn parse_m3u8(text: &str, dir: Option<&Path>) -> M3u {
         } else {
             let p = Path::new(l);
             let p = if p.is_absolute() { p.to_path_buf() } else { dir.join(p) };
-            if !p.exists() {
+            if !exists(&p) {
                 missing += 1;
                 info = None;
                 continue;
