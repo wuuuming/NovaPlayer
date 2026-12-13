@@ -77,7 +77,7 @@ Nothing is installed; no root is needed.
 From the system it needs:
   - GnuTLS (libgnutls.so.30) and system CA certificates for HTTPS
   - PulseAudio or PipeWire (libpulse.so.0) for sound
-  - Wayland or X11, and a Vulkan driver; without one: ./NovaPlayer.sh --backend sw (X11)
+  - Wayland or X11, and a Vulkan driver; without one: ./NovaPlayer.sh --backend sw (Wayland or X11)
 The Noto fonts are included. Service plugins come as separate packages.
 
 REPORTING A BUG

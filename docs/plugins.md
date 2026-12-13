@@ -4,7 +4,8 @@ A plugin adds a capability NovaPlayer does not have: a sound format, playlists f
 a connection to it (an account, or a server of your own), metadata for the songs it lists. It is a program in any language, run as a
 resident child process; NovaPlayer talks to it in JSON lines over its stdin / stdout.
 
-NovaPlayer ships no plugin for any service and no service credentials. A plugin that talks to a
+NovaPlayer binaries ship with no bundled service plugin and no service credentials (the optional
+service plugins in `crates/plugins/` are packaged and installed separately). A plugin that talks to a
 service uses that service's published API under its terms, with credentials its author obtained
 from the service. NovaPlayer plays only what a plugin hands it: PCM a decoder produces, or a
 stream address a service gives out. It does not decrypt protected files, and a plugin that does
@@ -114,7 +115,7 @@ same `id`:
   as it is done and in any order; a slow `playlist` does not hold up `resolve`. It must write
   each line (and its raw bytes) whole, never mixed with another's. Any other plugin gets one
   request at a time: the next comes after the answer, and the player's playback calls (`open`,
-  `read`, `resolve`, `stream`) go ahead of the others waiting.
+  `read`, `resolve`) go ahead of the others waiting.
 - A call has a time limit: `read`, `play_event` and `connect.cancel` 5 s, `open` 10 s, `thumbs`
   60 s, `playlist` 180 s, the rest 20 s (`novaplayer_plugin_protocol::timeout`; a plugin built on
   the kit gives itself `budget`, the limit less a tenth, at most 5 s, to write its answer). An
@@ -127,7 +128,8 @@ Every request carries `locale`, the player's language (`zh-CN`, `en`); texts the
 (errors, layer and option names, a playlist's group) should be in it, else in English. It may
 change between two requests (the user switched).
 
-Every plugin answers `hello` (its name and `api`) once started.
+A plugin may also answer `hello` (its name and `api`) for diagnostics or test probes; the player
+host does not require a startup handshake before the first capability call.
 
 ## decode
 

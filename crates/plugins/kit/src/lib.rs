@@ -1,4 +1,4 @@
-//! Shared plumbing for NovaPlayer service plugins (docs/plugins.md, protocol v2).
+//! Shared plumbing for NovaPlayer service plugins (docs/plugins.md, protocol v3).
 //!
 //! A plugin is a resident child process spoken to in JSON lines over stdin/stdout. This crate
 //! carries the boring parts so a service plugin only implements its calls:

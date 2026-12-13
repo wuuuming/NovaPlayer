@@ -30,8 +30,7 @@ NovaPlayer 标题栏 ☰ → 安装插件…，选择对应系统的 `NovaPlayer
 歌单链接支持 `music.163.com`、`y.qq.com` / `i.y.qq.com` 的完整分享链接，以及插件 URI。
 **不支持 `163cn.tv` 短链接跳转**；请先在浏览器取得完整歌单地址。
 
-Linux 可通过 Cargo 构建两个 binary，但本打包脚本仅面向 Windows；手工打包需把 manifest 的
-`exec` 改成实际无 `.exe` 的文件名（声明了控件时同时保留其 `.nui`）。
+手工打包时，Linux 包需把 manifest 的 `exec` 改成无 `.exe` 的实际文件名（声明了控件时同时保留其 `.nui`）。
 
 ## 音质
 

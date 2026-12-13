@@ -25,7 +25,7 @@ what the plugin declares in `plugin.json` and drawn by the player from data the 
 the sign-in (a QR, a link, a code, or form fields the plugin names), the lists it offers, its
 settings. A plugin's looks reach the face only through a slot (§A), never a panel of its own.
 If a flow needs more than the player's panel shows, it finishes in the browser (the `url` flow).
-The plugin panel and protocol v3: `plugins.md` §2.1.
+The plugin panel and protocol v3: `plugins.md`.
 
 Runs where: plugins of `plugins.md` are separate processes on a JSON pipe (any language; a
 crash does not take the player down). Realtime audio never goes over the pipe: up/downmix is
@@ -87,7 +87,7 @@ One slot today: `lyrics-tools`, the lyrics page's foot, after the player's own l
 A plugin's `metadata` answer may carry `layers`: extra lines under the lyrics, as LRC text with
 the same stamps as the lyrics. The player knows two, by id: `roma` (a romanisation) and `trans`
 (a translation); others are ignored. Showing them is the player's, not the plugin's: any source
-(a plugin today, a local file later) gives the same feature. The player lays each layer's line
+(a plugin or a local file) gives the same feature. The player lays each layer's line
 under the lyric line of the same stamp (within 50 ms), romanisation first, and puts a button
 for each layer the song carries in `lyrics-tools` (lit while on). A press folds the layer away
 under its lines, or unfolds it from under them, in a ripple from the line at the focus

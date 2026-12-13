@@ -6,7 +6,7 @@ How every change is checked: one command per level, every check in git, no machi
 
 | Level | What | Where it runs | Where it lives |
 |---|---|---|---|
-| L0 | unit tests: pure logic, crate internals, no window, no device | every OS, CI | beside the code in each repository; `cargo test --release --workspace` |
+| L0 | unit tests: pure logic, crate internals, no window, no device | every OS, CI | beside the code in each repository; `cargo test --profile ci --workspace` (`tools/ci.py`) or `cargo test --release --workspace` |
 | L1 | novaui rendering: the software backend's frames against a from-scratch repaint; GPU backends against the software reference where a device exists | every OS, CI (software) | maintained separately |
 | L2 | plugin protocol: manifests, the pipeline, calls, controls (the demo plugin, `examples/demo_plugin.rs`) | every OS, CI | unit tests here (part of L0's command) |
 | L3 | scenarios: the real app on the software backend, scripted input, null audio, generated media, a temp profile | Windows, CI | maintained separately |
@@ -29,8 +29,9 @@ git clone https://github.com/wuuuming/NovaPlayer.git && cd NovaPlayer
 python tools/ci.py          # fmt, clippy (-D warnings), unit tests
 ```
 
-Nothing to set up first beyond Rust (and on Windows LLVM, for the ASIO bindings). FFmpeg on
-Windows comes with Player-Core (its audio-only build, in the source tree); the build scripts
+Nothing to set up first beyond Rust (and on Windows LLVM/libclang, for the ASIO bindings; the
+build fetches Steinberg's ASIO SDK unless `CPAL_ASIO_DIR` is set). FFmpeg for both Windows and
+Linux comes with Player-Core (its audio-only build, in the source tree); the build scripts
 fetch the Noto fonts (this crate's, from Google Fonts' and Noto's repositories at pinned
 commits, each checked by sha256) into `target/`.
 
@@ -76,8 +77,8 @@ run's artifacts, to be tried.
 
 The three repositories run CI on GitHub Actions' hosted runners, named exactly (`windows-2025`,
 `ubuntu-24.04`, `ubuntu-22.04` for the Linux package) so an image change is a deliberate edit;
-Rust is pinned by each repository's `rust-toolchain.toml`. While NovaUI and Player-Core are
-private, NovaPlayer's workflows reach them with the secret `NOVA_READ_TOKEN` (Contents: read).
+Rust is pinned by each repository's `rust-toolchain.toml`. NovaUI and Player-Core are public
+repositories; if `NOVA_READ_TOKEN` is configured, workflows pass it when fetching them.
 
 ## Linux
 

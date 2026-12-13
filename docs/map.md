@@ -20,9 +20,10 @@ novaui::platform::run ──▶ Player (app/mod.rs, implements novaui::App)
   Msg::Present (the flush) ─▶ Player::turn: jobs drained, engine snapshot read, session
                                decisions, views present, deadlines kept
   after_layout ─▶ placements against laid-out boxes; NovaUI then settles every Clock
-   ├─ app/        Player, Msg, Command, jobs, settings, lyric styles
+   ├─ app/        Player, Msg, Command, jobs, kept, settings, lyric styles, query
    ├─ views/      writers of the tree: layout inputs, transport, now playing, side panel
-   │              (queue, lyrics, info), menus (flyouts), settings page, toast, import dialog
+   │              (queue, lyrics, info), menus (flyouts), settings page, toast, import dialog,
+   │              desktop lyrics
    ├─ library/    songs, lists (Queue), playlists store, library index, covers, lyrics, CUE, M3U
    ├─ playback/   Engine (player-core's AudioPlayer on its own thread), session (opening
    │              songs, the hand-over), output choice, kept volume, CLAP effects
@@ -34,25 +35,30 @@ crates/plugin-protocol   JSON value, parser (depth ≤ 64), line limits, API ver
 crates/plugins/          kit (pipe loop, HTTP, M3U8, util) and the service plugins (ncm, qqmusic)
                          ncm/src/lyrics.rs: YRC word timing to enhanced LRC, translation/romanisation layers
 tools/                   ci.py (fmt, build, clippy, unit tests), bump.py (pins), portable.py
-                         (the Windows or Linux zip), readings.py (search readings from Unihan)
+                         (the Windows or Linux zip), plugins.py (service plugin zips),
+                         readings.py (search readings from Unihan)
 .github/workflows/       ci.yml (main, PRs), release.yml (after CI on a new version: the release; by hand: artifacts)
 ```
 
 Threads: the UI thread (everything under `Player`, every view, the tree); `novaplayer-engine`
 (the player-core `AudioPlayer`, commands in, a snapshot and a wake out); `novaplayer-store` (playlist
-writes and reads) and `novaplayer-store-watch` (polls the playlists folder); NovaUI's workers (the
+writes and reads) and `novaplayer-store-watch` (polls the playlists folder); `novaplayer-index-0`
+(library index read-ahead); `novaplayer-readings` (loads the Unihan search table once);
+`novaplayer-desktop-lyrics` (joins the desktop-lyrics overlay's own UI thread spawned by NovaUI's
+`spawn_overlay`); NovaUI's workers (the
 `assets` serial queue: row tags; a local song's face, as a task); NovaUI's `novaui-wait`
 threads, one per task that waits (`Ui::spawn_waiting`: a plugin call, a link fetch, a rescan, a
 batch of tags with `read_tags`' scoped pool of 2–8 threads, a batch of thumbnails, a cover
 choice, a sign-in's call, the effects scan); the engine's own threads for the next song's resolve
 and a stream probe; per running plugin a reader (`plugin-<id>`) and a stderr logger (`plugin-<id>-err`);
-`plugin-fingerprint` per plugin folder hashed; one play-event reporter; the effects scan, which
+`plugin-fingerprint` per plugin folder hashed; a Linux keyring-write timeout thread (`plugins/accounts.rs`);
+one play-event reporter; the effects scan, which
 runs `novaplayer --scan-clap <file>` as a child per CLAP file; and player-core's own threads
 (its map §1).
 
 ## 2. Flows
 
-**Start.** `main` (a `--scan-clap` child exits at once) → crash hook → `platform::run` →
+**Start.** `lib.rs::run` (called from `main`; a `--scan-clap` child exits at once) → crash hook → `platform::run` →
 `Player::new`: the sheet (`NOVAPLAYER_UI_FILE` or the built-in `player.nui`; a debug build watches
 that file, or the checkout's `ui/player.nui`, and applies its edits live: NovaUI `Doc::watch`), string tables,
 `settings.txt`, the locale, the engine (with the kept volume, ReplayGain mode and the effects
@@ -69,7 +75,7 @@ keeps them; a confirm (`Confirm`) waits for its second press. Keys: novaui's fie
 **A turn's present.** Any message notifies `presentation`; its subscription delivers
 `Msg::Present` once in the flush → `Player::turn`: `drain_jobs` (the inbox), the engine's snapshot (a followed song, a seek not yet carried out, an error, the
 end), `hand_next`, the stand-in, `present` (now playing, side panel, menus, layout inputs,
-transport, toast). `after_layout`: the queue's rows against the list's height, the lyric scroll,
+transport, settings page, toast, import dialog, desktop lyrics, `drag_tick`). `after_layout`: the queue's rows against the list's height, the lyric scroll,
 flyout placement, the settings page; NovaUI then settles every owner's `Clock` (its asks of the
 turn become its ticker and timer).
 
@@ -145,7 +151,6 @@ makes them.
 | `app/jobs.rs` | `Job`, `Tasks` (a scope's), `Landed`, `JobSender` (the inbox), `land`, `drain_jobs` |
 | `app/kept.rs` | `Kept`, `Keeping` (what is changed and when it is due), `Player::keep` |
 | `library/reading.rs` | what a lyric file's lines under each line are: `sort_layers` lays them as `roma` (a romanisation of the song's script) or `trans` |
-| `views/menus/copy.rs` | 复制: the words' menu (复制 › what, `Command::CopyPick`) and a lyric line's; `Player::copy` puts it on the clipboard |
 | `app/settings.rs` | `SettingsFile` (`settings.txt`), `Player::set_setting`, the lyrics layers' file, `window_state` (`window.txt`: read by `lib.rs` for the window's bounds and by `Player::new` for the side panel, `SidePanel::restore`) |
 | `app/lyric_styles.rs` | lyric style packages: install, list, find, remove |
 | `app/query/` | `Query`: every typed word found in one of the names, as text, by reading or with a typo (`Found` ranks); `Signature` (a thing's names as bit masks: most things are passed over unfolded), `Query::narrows` (typed on: only what was found before can be found); `fold` (folding, pieces), `kana`, `hangul`, `han` (Unihan readings, `readings.z` by `tools/readings.py`), `typo` (bit-parallel edit distance) |
@@ -158,7 +163,7 @@ makes them.
 | `library/covers.rs` | which picture a song shows (`resolve`: chosen, file, folder), chosen covers, folder listings (images, each file's size and time) |
 | `playback/engine.rs` | `Engine`, `Cmd`, `Snapshot` (the UI copies it only after a writer advances the revision), `NextSong`, `Recover`; probes |
 | `playback/session.rs` | opening songs, the hand-over, the face's arrival and stand-in, transport actions |
-| `playback/output.rs` | `OutputChoice` (`output.txt`), device rows |
+| `playback/output.rs` | `OutputChoice` (`output.txt`), `Output` (cached systems, pending menu ask, active route), device rows |
 | `playback/gain.rs` | `Gain`, `KeptGain` (`volume.txt`) |
 | `playback/effects.rs` | `EffectsModel` (the CLAP chain kept), the scan and its cache |
 | `plugins/registry.rs` | manifests, `State`, enable with fingerprints, install (zip/tar reader), remove, reload |
@@ -176,7 +181,7 @@ makes them.
 | `views/transport.rs` | the control bar (`FrameIn` from `views/present.rs`), the timed reveal over the artwork, the volume tip |
 | `views/now_playing.rs` | artwork slots and crossfade, the words' two blocks, the backdrop effect (its GPU program `views/field.wgsl`, compiled by build.rs) |
 | `views/side_panel/` | `SidePanel`: open/close and page turns (`mod.rs`), the queue's rows, scroll, drag, rails (`queue.rs`), multi-select (`select.rs`: the chosen songs, Shift's range, a sweep), lyric groups, styles, layers (`lyrics.rs`), the info page (`info.rs`) |
-| `views/menus/` | `Menus` on two novaui `Flyout`s: playlist, app, plugin, row, sort, cover, option, output, dropdown lists, the drag target |
+| `views/menus/` | `Menus` on two novaui `Flyout`s: playlist, app, plugin, row, sort, cover, option, output, dropdown lists, the drag target; `copy.rs` (复制 › words and lyric line menus, `Player::copy`) |
 | `views/settings_page.rs` | the settings page: levels, cards, sliders, switches, `SETTINGS` |
 | `views/plugin_view.rs`, `plugin_controls.rs` | one plugin's description for both containers; mounted controls |
 | `views/import_dialog.rs`, `toast.rs` | the import dialog; the toast |
@@ -200,7 +205,7 @@ can carry it (principles D2).
 | Inbox | `JobSender`, `Msg::Jobs`, `drain_jobs` | the app · any thread → UI | what another thread reports on its own: a row read on the assets queue (with its list's version), the effects' host thread, the playlists folder's watcher | a `Job` |
 | Assets queue | `Player::assets` (novaui `Queue`) | the app · novaui worker | row tags and thumbnails, one at a time, bounded | a closure |
 | Engine | `playback/engine.rs` | the app · engine thread | open, play, pause, seek, volume, ReplayGain, next song, recovery, device loss | a `Cmd` |
-| Snapshot | `Engine::state`, `Snapshot` | a song · engine → UI | what the sound does now, by version; counters for held and no-device | — |
+| Snapshot | `Engine::state` (`Published`), `Engine::changed_snapshot`, `Snapshot` | a song · engine → UI | what the sound does now, by version; counters for held and no-device | — |
 | Song version | `Playback::new_version`, `handed` | a song · UI | which open or handed song a snapshot, job or flyout is about | a number |
 | Kept file | `files::write_atomic`, `read_kept` | a file · caller | a file whole or not at all; a damaged one set aside | bytes |
 | Kept state | `app/kept.rs` `Keeping`, `Player::keep`, `Msg::Keep`; `Store::keep`, `Store::run` | the app · UI → store thread | the user's state on disk: written a fixed time after its first change, in order with the lists, all at once by `rescue` | a `Kept` |
@@ -233,7 +238,7 @@ suite, named here by scenario.
 | Product regressions, settings page, menus | `views/` | scenario `product`, `search_style_tests.rs`, `settings_page.rs` test |
 | Desktop lyrics | `views/desktop_lyrics.rs` | its unit tests (lines, sweep, sizes, place, the painted plate) |
 | Playlists on disk | `library/store.rs` | `list_roundtrip`, `files.rs` tests |
-| Library index, faces kept, covers | `library/disk_cache.rs`, `index.rs`, `plugins/client.rs` `cache`, `covers.rs` | their unit tests; `artwork_cache_shares_content_not_album_metadata`; scenario `queue::an_albums_rows_share_one_picture`; `lyrics::tests::a_song_known_to_have_lyrics_keeps_the_lyrics_page_while_they_come` |
+| Library index, faces kept, covers | `library/disk_cache.rs`, `index.rs`, `plugins/client.rs` `cache`, `covers.rs` | their unit tests; `artwork_cache_shares_content_not_album_metadata`; scenario `queue::an_albums_rows_share_one_picture`; `lyrics::tests::the_queue_shows_until_the_lyrics_come` |
 | Plugins: host, calls, sign-in, packages, controls, PCM | `plugins/` | `host.rs`, `client.rs`, `registry.rs`, `controls.rs`, `pcm.rs`, `prints.rs` unit tests (with `examples/demo_plugin.rs`); scenario `plugins` (`plugins_check`, run by `product_regressions`) |
 | Online thumbnails | `plugins/prefetch.rs`, `client.rs` | `online_thumbnails_prefetch` (L5 manual, scenario `manual`: a real plugin) |
 | Output choice, devices | `playback/output.rs`, `menus/output.rs` | `choice_round_trips_and_routes`; `output_device_inventory` (L5 manual) |
