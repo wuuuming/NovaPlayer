@@ -45,6 +45,11 @@ impl Reply {
         self.str(k).filter(|v| !v.trim().is_empty()).map(str::to_owned)
     }
 
+    /// Refreshed account credential returned by the plugin, if any.
+    pub fn updated_credential(&self) -> Option<&str> {
+        self.str("updated_credential").filter(|v| !v.is_empty())
+    }
+
     /// The song's words an answer gives (`open`'s, `metadata`'s): the keys `title`, `artist`,
     /// `album`, `album_artist`, `track`, `date`, `genre` (plugins.md), each a `text`.
     pub fn tags(&self) -> crate::library::Tags {
@@ -66,6 +71,43 @@ enum Msg {
     Gone(String),
 }
 
+/// Reusable buffer pool for raw binary reply blocks (such as PCM `read` payloads).
+#[derive(Default)]
+pub struct BufferPool {
+    bufs: Mutex<Vec<Vec<u8>>>,
+}
+
+const POOL_MAX_BUFS: usize = 8;
+const POOL_MAX_CAP: usize = 1 << 20;
+
+impl BufferPool {
+    pub fn take(&self, needed: usize) -> Vec<u8> {
+        let mut bufs = self.bufs.locked();
+        if let Some(pos) = bufs.iter().position(|b| b.capacity() >= needed) {
+            let mut b = bufs.swap_remove(pos);
+            b.clear();
+            return b;
+        }
+        if let Some(mut b) = bufs.pop() {
+            b.clear();
+            b.reserve(needed.min(64 << 10));
+            return b;
+        }
+        Vec::with_capacity(needed.min(64 << 10))
+    }
+
+    pub fn put(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > POOL_MAX_CAP {
+            return;
+        }
+        buf.clear();
+        let mut bufs = self.bufs.locked();
+        if bufs.len() < POOL_MAX_BUFS {
+            bufs.push(buf);
+        }
+    }
+}
+
 /// The calls waiting for their answer, by request id. Shared with the reader thread, which
 /// hands each answer to its caller and, when the plugin's output ends, fails them all.
 #[derive(Default)]
@@ -75,24 +117,36 @@ struct Pending {
     gone: Option<String>,
 }
 
+impl Pending {
+    fn fail_all(&mut self, why: String) {
+        if self.gone.is_some() {
+            return;
+        }
+        for (_, tx) in self.calls.drain() {
+            let _ = tx.send(Msg::Gone(why.clone()));
+        }
+        self.gone = Some(why);
+    }
+}
+
 struct Proc {
     child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
     pending: Arc<Mutex<Pending>>,
     next: AtomicU64,
+    timeouts: std::sync::atomic::AtomicUsize,
 }
 
 impl Proc {
+    /// Checks liveness via the reader thread's exit flag without a `try_wait` syscall.
     fn alive(&self) -> bool {
-        self.pending.locked().gone.is_none() && self.child.locked().try_wait().ok().flatten().is_none()
+        self.pending.locked().gone.is_none()
     }
 
-    fn kill(&self) {
-        let _ = self.child.locked().kill();
-    }
-
-    /// Killed and gone: its program's file is no longer in use when this returns.
+    /// Marks the process gone, wakes waiting callers, and waits for exit so its executable file
+    /// is no longer in use when this returns.
     fn stop(&self) {
+        self.pending.locked().fail_all("stopped".into());
         let mut child = self.child.locked();
         let _ = child.kill();
         let _ = child.wait();
@@ -125,24 +179,34 @@ struct Gate {
 }
 
 fn urgent(call: &str) -> bool {
-    matches!(call, "open" | "read" | "resolve" | "stream")
+    matches!(call, "open" | "read" | "resolve")
 }
 
 impl Gate {
-    fn enter(&self, urgent: bool) {
+    fn enter_timeout(&self, urgent: bool, deadline: Instant) -> bool {
         let mut g = self.state.locked();
         if urgent {
             g.1 += 1;
             while g.0 {
-                g = crate::sync::wait(&self.turn, g);
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    g.1 -= 1;
+                    return false;
+                }
+                g = self.turn.wait_timeout(g, left).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
             }
             g.1 -= 1;
         } else {
             while g.0 || g.1 > 0 {
-                g = crate::sync::wait(&self.turn, g);
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return false;
+                }
+                g = self.turn.wait_timeout(g, left).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
             }
         }
         g.0 = true;
+        true
     }
     fn leave(&self) {
         self.state.locked().0 = false;
@@ -169,17 +233,58 @@ struct Entry {
 #[derive(Clone, Default)]
 pub struct Host {
     slots: Arc<Mutex<BTreeMap<String, Entry>>>,
+    buf_pool: Arc<BufferPool>,
 }
 
 const RESTARTS_PER_MINUTE: usize = 3;
 
 impl Host {
+    /// Returns a buffer from a binary reply (such as PCM `read`) to the reusable pool.
+    pub fn recycle_buf(&self, buf: Vec<u8>) {
+        self.buf_pool.put(buf);
+    }
+
     /// Makes `id` callable (it starts on its first call). Re-registering after a change stops the
-    /// running instance.
+    /// previous running instance before installing the new slot.
     pub fn register(&self, id: &str, dir: PathBuf, exec: PathBuf, concurrent: bool) {
         let slot = Slot { exec, dir, proc: None, starts: VecDeque::new() };
         let entry = Entry { gate: Arc::default(), slot: Arc::new(Mutex::new(slot)), concurrent };
-        self.slots.locked().insert(id.to_owned(), entry);
+        let old = self.slots.locked().remove(id);
+        if let Some(old) = old {
+            let running = old.slot.locked().proc.take();
+            if let Some(p) = running {
+                p.stop();
+            }
+        }
+        let raced = self.slots.locked().insert(id.to_owned(), entry);
+        if let Some(raced) = raced {
+            let running = raced.slot.locked().proc.take();
+            if let Some(p) = running {
+                p.stop();
+            }
+        }
+    }
+
+    /// Best-effort notification sent only if `id` already has a live running process; never
+    /// starts or restarts a plugin process.
+    pub fn notify(&self, id: &str, call: &str, params: &[(&str, Value)]) {
+        let entry = match self.slots.locked().get(id).cloned() {
+            Some(e) => e,
+            None => return,
+        };
+        let proc = match entry.slot.locked().proc.clone() {
+            Some(p) if p.alive() => p,
+            _ => return,
+        };
+        let n = proc.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut fields: BTreeMap<String, Value> = params.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect();
+        fields.insert("id".into(), Value::Num(n as f64));
+        fields.insert("call".into(), Value::Str(call.into()));
+        fields.insert("locale".into(), Value::Str(novaui::i18n::global().locale()));
+        let mut line = json::write(&Value::Obj(fields));
+        line.push('\n');
+        let mut w = proc.stdin.locked();
+        let _ = w.write_all(line.as_bytes()).and_then(|_| w.flush());
     }
 
     /// Makes `id` uncallable and stops its process now, not when the last call on it ends: its
@@ -192,12 +297,23 @@ impl Host {
         }
     }
 
+    /// Stops every running plugin subprocess on shutdown.
+    pub fn shutdown_all(&self) {
+        let entries: Vec<Entry> = self.slots.locked().values().cloned().collect();
+        for e in entries {
+            let running = e.slot.locked().proc.take();
+            if let Some(p) = running {
+                p.stop();
+            }
+        }
+    }
+
     pub fn registered(&self, id: &str) -> bool {
         self.slots.locked().contains_key(id)
     }
 
     /// The plugin's running process, started if it is not (at most three starts a minute).
-    fn process(id: &str, slot: &Mutex<Slot>) -> Result<Arc<Proc>, String> {
+    fn process(id: &str, slot: &Mutex<Slot>, pool: &Arc<BufferPool>) -> Result<Arc<Proc>, String> {
         let mut s = slot.locked();
         if s.proc.as_ref().is_some_and(|p| !p.alive()) {
             s.proc = None;
@@ -213,7 +329,7 @@ impl Host {
             return Err(novaui::i18n::t("err.plugin-crashing", &[("id", id)]));
         }
         s.starts.push_back(now);
-        let p = Arc::new(spawn(id, &s.exec, &s.dir)?);
+        let p = Arc::new(spawn(id, &s.exec, &s.dir, pool.clone())?);
         s.proc = Some(p.clone());
         Ok(p)
     }
@@ -235,12 +351,20 @@ impl Host {
     pub fn call(&self, id: &str, call: &str, params: &[(&str, Value)], timeout: Duration) -> Result<Reply, String> {
         let entry =
             self.slots.locked().get(id).cloned().ok_or_else(|| novaui::i18n::t("err.plugin-off", &[("id", id)]))?;
+        let deadline = Instant::now() + timeout;
         // A plugin takes its calls one at a time; a concurrent one is not queued.
-        let _turn = (!entry.concurrent).then(|| {
-            entry.gate.enter(urgent(call));
-            Turn(&entry.gate)
-        });
-        let p = Self::process(id, &entry.slot)?;
+        let _turn = if !entry.concurrent {
+            if !entry.gate.enter_timeout(urgent(call), deadline) {
+                return Err(novaui::i18n::t(
+                    "err.plugin-timeout",
+                    &[("id", id), ("s", &timeout.as_secs().to_string())],
+                ));
+            }
+            Some(Turn(&entry.gate))
+        } else {
+            None
+        };
+        let p = Self::process(id, &entry.slot, &self.buf_pool)?;
         let n = p.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::channel();
         {
@@ -255,18 +379,21 @@ impl Host {
         fields.insert("call".into(), Value::Str(call.into()));
         // The player's language, on every request: it may change between two (`plugins.md`).
         fields.insert("locale".into(), Value::Str(novaui::i18n::global().locale()));
-        let line = json::write(&Value::Obj(fields));
+        let mut line = json::write(&Value::Obj(fields));
+        line.push('\n');
         let wrote = {
             let mut w = p.stdin.locked();
-            writeln!(w, "{line}").and_then(|_| w.flush())
+            w.write_all(line.as_bytes()).and_then(|_| w.flush())
         };
         if wrote.is_err() {
             p.pending.locked().calls.remove(&n);
             Self::retire(&entry.slot, &p);
             return Err(novaui::i18n::t("err.plugin-exited", &[("id", id)]));
         }
-        match rx.recv_timeout(timeout) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
             Ok(Msg::Reply(r)) => {
+                p.timeouts.store(0, Ordering::Relaxed);
                 if r.value.get("ok").and_then(Value::as_bool) == Some(true) {
                     Ok(r)
                 } else {
@@ -278,15 +405,14 @@ impl Host {
                 Err(novaui::i18n::t("err.plugin-exited-why", &[("id", id), ("why", &why)]))
             }
             Err(RecvTimeoutError::Timeout) => {
-                // Dropped. With nothing else waiting on it the plugin is hung: it answers nothing
-                // again, so it is killed. With other calls in flight it may only be busy.
                 let idle = {
                     let mut pending = p.pending.locked();
                     pending.calls.remove(&n);
                     pending.calls.is_empty()
                 };
-                if idle {
-                    p.kill();
+                let strikes = p.timeouts.fetch_add(1, Ordering::Relaxed) + 1;
+                if idle || strikes >= 2 {
+                    p.stop();
                     Self::retire(&entry.slot, &p);
                 }
                 Err(novaui::i18n::t("err.plugin-timeout", &[("id", id), ("s", &timeout.as_secs().to_string())]))
@@ -299,7 +425,7 @@ impl Host {
     }
 }
 
-fn spawn(id: &str, exec: &std::path::Path, dir: &std::path::Path) -> Result<Proc, String> {
+fn spawn(id: &str, exec: &std::path::Path, dir: &std::path::Path, pool: Arc<BufferPool>) -> Result<Proc, String> {
     let mut cmd = Command::new(exec);
     cmd.current_dir(dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -317,13 +443,27 @@ fn spawn(id: &str, exec: &std::path::Path, dir: &std::path::Path) -> Result<Proc
     let tag = id.to_owned();
     std::thread::Builder::new()
         .name(format!("plugin-{id}"))
-        .spawn(move || read_loop(stdout, &reader))
+        .spawn(move || read_loop(stdout, &reader, &pool))
         .map_err(|e| e.to_string())?;
     std::thread::Builder::new()
         .name(format!("plugin-{id}-err"))
         .spawn(move || log_lines(stderr, |line| eprintln!("[plugin {tag}] {line}")))
         .map_err(|e| e.to_string())?;
-    Ok(Proc { child: Mutex::new(child), stdin: Mutex::new(stdin), pending, next: AtomicU64::new(0) })
+    Ok(Proc {
+        child: Mutex::new(child),
+        stdin: Mutex::new(stdin),
+        pending,
+        next: AtomicU64::new(0),
+        timeouts: std::sync::atomic::AtomicUsize::new(0),
+    })
+}
+
+/// Ensures `pending.gone` is set whenever the reader thread exits, even unexpectedly.
+struct GoneGuard<'a>(&'a Mutex<Pending>);
+impl Drop for GoneGuard<'_> {
+    fn drop(&mut self) {
+        self.0.locked().fail_all("output ended".into());
+    }
 }
 
 /// The most raw bytes one answer may carry.
@@ -345,28 +485,34 @@ fn log_lines(stderr: impl Read, mut log: impl FnMut(&str)) {
     }
 }
 
-/// An answer's `bytes` block, read as it arrives: a plugin that announces more than it sends
-/// makes the host hold only what it sent.
-fn read_block(r: &mut impl Read, k: usize) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    r.take(k as u64).read_to_end(&mut bytes).ok()?;
-    (bytes.len() == k).then_some(bytes)
+/// An answer's `bytes` block, read into a pooled buffer as it arrives: a plugin that announces
+/// more than it sends makes the host hold only what it sent.
+fn read_block_pooled(r: &mut impl Read, k: usize, pool: &BufferPool) -> Option<Vec<u8>> {
+    let mut bytes = pool.take(k);
+    if r.take(k as u64).read_to_end(&mut bytes).is_err() || bytes.len() != k {
+        pool.put(bytes);
+        return None;
+    }
+    Some(bytes)
 }
 
-fn read_loop(stdout: impl Read, pending: &Mutex<Pending>) {
+#[cfg(test)]
+fn read_block(r: &mut impl Read, k: usize) -> Option<Vec<u8>> {
+    read_block_pooled(r, k, &BufferPool::default())
+}
+
+fn read_loop(stdout: impl Read, pending: &Mutex<Pending>, pool: &BufferPool) {
+    let _guard = GoneGuard(pending);
     // The output ended: every call waiting is failed, and no new one is accepted.
     let end = |why: String| {
-        let mut p = pending.locked();
-        for (_, tx) in p.calls.drain() {
-            let _ = tx.send(Msg::Gone(why.clone()));
-        }
-        p.gone = Some(why);
+        pending.locked().fail_all(why);
     };
     let mut r = BufReader::with_capacity(1 << 16, stdout);
+    let mut line = Vec::new();
+    // The line and its `\r\n`.
+    let longest = novaplayer_plugin_protocol::MAX_LINE_BYTES + 2;
     loop {
-        let mut line = Vec::new();
-        // The line and its `\r\n`.
-        let longest = novaplayer_plugin_protocol::MAX_LINE_BYTES + 2;
+        line.clear();
         match r.by_ref().take(longest as u64).read_until(b'\n', &mut line) {
             Ok(0) => return end("output ended".into()),
             Err(e) => return end(e.to_string()),
@@ -387,14 +533,25 @@ fn read_loop(stdout: impl Read, pending: &Mutex<Pending>) {
         if k > MAX_BYTES {
             return end("data block too large".into());
         }
-        let Some(bytes) = read_block(&mut r, k) else {
-            return end("data block incomplete".into());
+        let bytes = if k == 0 {
+            Vec::new()
+        } else {
+            match read_block_pooled(&mut r, k, pool) {
+                Some(b) => b,
+                None => return end("data block incomplete".into()),
+            }
         };
         // An answer nobody waits for (its call timed out) is dropped; so is a line with no id.
-        let Some(id) = value.get("id").and_then(Value::as_u64) else { continue };
+        let Some(id) = value.get("id").and_then(Value::as_u64) else {
+            pool.put(bytes);
+            continue;
+        };
         let waiting = pending.locked().calls.remove(&id);
-        if let Some(tx) = waiting {
-            let _ = tx.send(Msg::Reply(Reply { value, bytes }));
+        match waiting {
+            Some(tx) => {
+                let _ = tx.send(Msg::Reply(Reply { value, bytes }));
+            }
+            None => pool.put(bytes),
         }
     }
 }
@@ -570,5 +727,33 @@ mod tests {
         // Announced at a terabyte, ten bytes sent: refused, with only what came in held.
         assert_eq!(read_block(&mut &b"0123456789"[..], 1 << 40), None);
         assert_eq!(read_block(&mut &b"0123456789tail"[..], 10).as_deref(), Some(&b"0123456789"[..]));
+    }
+
+    #[test]
+    fn buffer_pool_reuses_and_bounds_capacity() {
+        let pool = BufferPool::default();
+        let mut b = pool.take(16);
+        b.extend_from_slice(&[1, 2, 3, 4]);
+        let ptr = b.as_ptr();
+        pool.put(b);
+        let reused = pool.take(4);
+        assert_eq!(reused.as_ptr(), ptr, "pooled buffer should be reused");
+        assert!(reused.is_empty());
+        // Oversized buffer is dropped rather than retained in the pool.
+        let huge = Vec::with_capacity(POOL_MAX_CAP + 1);
+        let huge_ptr = huge.as_ptr();
+        pool.put(huge);
+        let next = pool.take(16);
+        assert_ne!(next.as_ptr(), huge_ptr);
+    }
+
+    #[test]
+    fn gate_enter_timeout_returns_false_when_busy() {
+        let gate = Gate::default();
+        assert!(gate.enter_timeout(false, Instant::now() + Duration::from_millis(50)));
+        assert!(!gate.enter_timeout(true, Instant::now() + Duration::from_millis(20)));
+        gate.leave();
+        assert!(gate.enter_timeout(false, Instant::now() + Duration::from_millis(50)));
+        gate.leave();
     }
 }

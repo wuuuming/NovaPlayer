@@ -9,7 +9,7 @@ use crate::sync::Locked;
 use novaplayer_plugin_protocol::json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// The process's plugin host and which plugin decodes which extension (kept in step with the
@@ -19,16 +19,31 @@ pub fn host() -> &'static Host {
     H.get_or_init(Host::default)
 }
 
-static DECODERS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-/// URI scheme → the plugin that resolves it.
-static SCHEMES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+type Schemes = Arc<[(String, String)]>;
 
-/// Registers the enabled plugins with the host and records their decode extensions and URI
-/// schemes.
+static DECODERS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// Immutable snapshot of URI scheme → the plugin that resolves it.
+static SCHEMES: Mutex<Option<Schemes>> = Mutex::new(None);
+/// Immutable snapshot of plugins that declared `provides.play_events`.
+static PLAY_EVENTS: Mutex<Option<Arc<[String]>>> = Mutex::new(None);
+
+fn empty_schemes() -> Arc<[(String, String)]> {
+    static EMPTY: OnceLock<Arc<[(String, String)]>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::from(Vec::new())).clone()
+}
+
+/// Returns a cheap clone of the current URI scheme → plugin snapshot.
+pub fn schemes() -> Arc<[(String, String)]> {
+    SCHEMES.locked().clone().unwrap_or_else(empty_schemes)
+}
+
+/// Registers the enabled plugins with the host and records their decode extensions, URI
+/// schemes, and play-event subscriptions.
 pub fn sync(reg: &crate::plugins::registry::Registry) {
     let h = host();
     let mut dec = Vec::new();
     let mut sch = Vec::new();
+    let mut events = Vec::new();
     for p in &reg.list {
         let id = p.id();
         match (&p.manifest, &p.state) {
@@ -42,12 +57,22 @@ pub fn sync(reg: &crate::plugins::registry::Registry) {
                 for s in &m.provides.schemes {
                     sch.push((s.clone(), id.clone()));
                 }
+                if m.provides.play_events {
+                    events.push(id.clone());
+                }
             }
             _ => h.unregister(&id),
         }
     }
     *DECODERS.locked() = dec;
-    *SCHEMES.locked() = sch;
+    *SCHEMES.locked() = Some(Arc::from(sch));
+    *PLAY_EVENTS.locked() = Some(Arc::from(events));
+}
+
+/// Whether enabled plugin `id` declared `provides.play_events`.
+pub fn wants_play_events(id: &str) -> bool {
+    let list = PLAY_EVENTS.locked().clone();
+    list.is_some_and(|l| l.iter().any(|p| p == id))
 }
 
 /// Stops every running plugin and registers the enabled ones afresh (重新加载插件): a plugin
@@ -60,14 +85,24 @@ pub fn reload(reg: &crate::plugins::registry::Registry) {
     sync(reg);
 }
 
+/// Whether an enabled plugin resolves URIs of `scheme` (no allocation).
+pub fn has_resolver(scheme: &str) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if TEST_SCHEMES.locked().iter().any(|(s, _)| s.eq_ignore_ascii_case(scheme)) {
+        return true;
+    }
+    schemes().iter().any(|(s, _)| s.eq_ignore_ascii_case(scheme))
+}
+
 /// The plugin that resolves URIs of `scheme`, if an enabled one declares it.
 pub fn resolver_for(scheme: &str) -> Option<String> {
-    let scheme = scheme.to_ascii_lowercase();
     #[cfg(any(test, feature = "test-support"))]
-    if let Some(id) = TEST_SCHEMES.locked().iter().find(|(s, _)| *s == scheme).map(|(_, id)| id.clone()) {
+    if let Some(id) =
+        TEST_SCHEMES.locked().iter().find(|(s, _)| s.eq_ignore_ascii_case(scheme)).map(|(_, id)| id.clone())
+    {
         return Some(id);
     }
-    SCHEMES.locked().iter().find(|(s, _)| *s == scheme).map(|(_, id)| id.clone())
+    schemes().iter().find(|(s, _)| s.eq_ignore_ascii_case(scheme)).map(|(_, id)| id.clone())
 }
 
 /// Schemes the tests register by hand: kept apart from `sync`, which other tests run.
@@ -103,12 +138,26 @@ pub struct PcmInfo {
     pub tags: crate::library::Tags,
 }
 
+/// Holds an optional plugin-issued stream handle and sends a best-effort `close` when dropped.
+struct StreamGuard {
+    plugin: String,
+    id: String,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        host().notify(&self.plugin, "close", &[("stream_id", Value::Str(self.id.clone()))]);
+    }
+}
+
 /// A file a plugin decodes.
 #[derive(Clone)]
 pub struct PcmSource {
     pub plugin: String,
     pub path: PathBuf,
     pub info: PcmInfo,
+    /// Optional handle returned by `open`; older plugins omit it and receive `path` on each read.
+    stream: Option<Arc<StreamGuard>>,
 }
 
 impl PcmSource {
@@ -123,32 +172,59 @@ impl PcmSource {
             .filter(|c| (1.0..=8.0).contains(c))
             .ok_or_else(|| novaui::i18n::t("err.pcm-no-channels", &[]))? as u16;
         let frames = r.num("frames").filter(|f| *f > 0.0).map(|f| f as u64);
+        let stream = r
+            .str("stream_id")
+            .filter(|s| !s.is_empty())
+            .map(|id| Arc::new(StreamGuard { plugin: plugin.to_owned(), id: id.to_owned() }));
         let tags = crate::library::Tags {
             duration: frames.map(|f| Duration::from_secs_f64(f as f64 / f64::from(rate))),
             ..r.tags()
         };
         let info = PcmInfo { rate, channels, frames, tags };
-        Ok(PcmSource { plugin: plugin.to_owned(), path: path.to_owned(), info })
+        Ok(PcmSource { plugin: plugin.to_owned(), path: path.to_owned(), info, stream })
     }
 
     pub fn frame_bytes(&self) -> u64 {
         u64::from(self.info.channels) * 2
     }
 
-    /// PCM from frame `at`, up to `frames` frames (empty at the end).
-    pub fn read(&self, at: u64, frames: u64) -> Result<Vec<u8>, String> {
-        let r = host().ask(
-            &self.plugin,
-            "read",
-            &[
-                ("path", Value::Str(self.path.to_string_lossy().into())),
-                ("at", Value::Num(at as f64)),
-                ("frames", Value::Num(frames as f64)),
-            ],
-        )?;
+    fn read_params(&self, at: u64, frames: u64) -> [(&'static str, Value); 3] {
+        let target = match &self.stream {
+            Some(s) => ("stream_id", Value::Str(s.id.clone())),
+            None => ("path", Value::Str(self.path.to_string_lossy().into())),
+        };
+        [target, ("at", Value::Num(at as f64)), ("frames", Value::Num(frames as f64))]
+    }
+
+    fn read_reply(&self, at: u64, frames: u64) -> Result<Vec<u8>, String> {
+        let params = self.read_params(at, frames);
+        let r = host().ask(&self.plugin, "read", &params)?;
         let mut b = r.bytes;
         b.truncate((b.len() as u64 / self.frame_bytes() * self.frame_bytes()) as usize);
         Ok(b)
+    }
+
+    /// PCM from frame `at`, up to `frames` frames (empty at the end).
+    pub fn read(&self, at: u64, frames: u64) -> Result<Vec<u8>, String> {
+        self.read_reply(at, frames)
+    }
+
+    /// Reads PCM into caller-provided `out`, returning the host reply buffer to the pool so
+    /// steady-state readers avoid repeated heap allocations.
+    #[allow(dead_code)]
+    pub fn read_into(&self, at: u64, frames: u64, out: &mut Vec<u8>) -> Result<usize, String> {
+        let b = self.read_reply(at, frames)?;
+        let n = b.len();
+        out.clear();
+        out.extend_from_slice(&b);
+        host().recycle_buf(b);
+        Ok(n)
+    }
+
+    /// Returns a PCM buffer previously obtained from [`PcmSource::read`] to the host pool.
+    #[allow(dead_code)]
+    pub fn recycle_buf(buf: Vec<u8>) {
+        host().recycle_buf(buf);
     }
 }
 
@@ -211,10 +287,31 @@ mod tests {
         // A seek is a read elsewhere: frame 50 000 matches what `read` says for it.
         let mut b = [0u8; 8];
         assert_eq!(wav.read(44 + 50_000 * 4, &mut b).unwrap(), 8);
-        assert_eq!(&b[..], &src.read(50_000, 2).unwrap()[..]);
+        let mut reused = Vec::new();
+        assert_eq!(src.read_into(50_000, 2, &mut reused).unwrap(), 8);
+        assert_eq!(&b[..], &reused[..]);
         // Past the end: nothing.
         assert_eq!(wav.read(44 + 96_000 * 4, &mut b).unwrap(), 0);
         let _ = std::fs::remove_file(tone);
+    }
+
+    #[test]
+    fn read_params_prefers_stream_id_and_falls_back_to_path() {
+        let info = PcmInfo { rate: 48_000, channels: 2, frames: Some(100), tags: Default::default() };
+        let legacy =
+            PcmSource { plugin: "legacy".into(), path: PathBuf::from("a/b.tone"), info: info.clone(), stream: None };
+        let p_legacy = legacy.read_params(10, 20);
+        assert_eq!(p_legacy[0].0, "path");
+
+        let handle = PcmSource {
+            plugin: "modern".into(),
+            path: PathBuf::from("a/b.tone"),
+            info,
+            stream: Some(Arc::new(StreamGuard { plugin: "modern".into(), id: "s-42".into() })),
+        };
+        let p_handle = handle.read_params(10, 20);
+        assert_eq!(p_handle[0].0, "stream_id");
+        assert_eq!(p_handle[0].1.as_str(), Some("s-42"));
     }
 }
 

@@ -48,9 +48,9 @@ impl SidePanel {
     /// The info page describes `face` / `song`: its rows are worked out now, their elements made
     /// at the next present.
     fn fill_info(&mut self, track: Option<&NowPlayingTrack>, song: Option<&Song>) {
-        self.info_scroll.jump(0.0);
-        self.info_stale = true;
-        self.info_groups.clear();
+        self.info.scroll.jump(0.0);
+        self.info.stale = true;
+        self.info.groups.clear();
         let Some(f) = track else {
             self.shown.edit().info_up = false;
             return;
@@ -107,20 +107,20 @@ impl SidePanel {
                 ("info.location", loc.unwrap_or_else(|| library::MISSING.into())),
             ],
         ];
-        self.info_groups = groups;
+        self.info.groups = groups;
     }
 
     /// The info rows' elements follow the rows set since the last present.
     pub(super) fn present_info(&mut self, ui: &mut Ui, doc: &mut Doc) {
-        if !std::mem::take(&mut self.info_stale) {
+        if !std::mem::take(&mut self.info.stale) {
             return;
         }
         let rows = doc.id("info-rows");
-        for g in self.info_rows.drain(..) {
+        for g in self.info.rows.drain(..) {
             ui.tree.remove(g);
         }
         doc.prune(ui);
-        for (gi, g) in self.info_groups.iter().enumerate() {
+        for (gi, g) in self.info.groups.iter().enumerate() {
             let Ok(gid) = doc.instantiate(ui, rows, None, "InfoGroup", &[], &format!("ig{gi}")) else { continue };
             for (ri, (label, value)) in g.iter().enumerate() {
                 let _ = doc.instantiate(
@@ -132,7 +132,7 @@ impl SidePanel {
                     &format!("ig{gi}.{ri}"),
                 );
             }
-            self.info_rows.push(gid);
+            self.info.rows.push(gid);
         }
     }
 
@@ -145,7 +145,7 @@ impl SidePanel {
         }
         let (_, ph) = ui.tree.size(pane);
         let (_, rh) = ui.tree.size(doc.id("info-rows"));
-        self.info_scroll.event(ui, pane, None, (0.0, (rh - ph).max(0.0)), ev);
+        self.info.scroll.event(ui, pane, None, (0.0, (rh - ph).max(0.0)), ev);
         self.clock.frame();
         true
     }
@@ -153,16 +153,20 @@ impl SidePanel {
     /// The info page's rows: centred when they fit (the pane's justify), else from the top less
     /// the scroll (a centred overflow would cut both ends).
     pub fn place_info(&mut self, ui: &mut Ui, doc: &Doc) {
-        let (pane, rows) = (doc.id("info-pane"), doc.id("info-rows"));
+        if !self.shown.shows_info() {
+            return;
+        }
+        let ids = self.ensure_ids(ui, doc);
+        let (pane, rows) = (ids.info_pane, ids.info_rows);
         let (_, ph) = ui.tree.size(pane);
         let (_, rh) = ui.tree.size(rows);
         let over = (rh - ph).max(0.0);
         let now = ui.now();
-        self.info_scroll.keep(0.0, over, now);
-        if !self.info_scroll.done(now) {
+        self.info.scroll.keep(0.0, over, now);
+        if !self.info.scroll.done(now) {
             self.clock.frame();
         }
-        let y = over * 0.5 - self.info_scroll.at(now);
+        let y = over * 0.5 - self.info.scroll.at(now);
         if (ui.tree.prop(rows, Prop::Y) - y).abs() > 0.01 {
             ui.tree.set_translate(rows, 0.0, y);
         }

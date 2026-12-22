@@ -5,12 +5,163 @@
 use crate::library::{Song, Tags};
 use crate::playback::engine::Span;
 use crate::sync::Locked;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
 use std::time::Duration;
 
 const INDEX_MAGIC: &str = "NVPLAYLISTS 1";
 const LIST_MAGIC: &str = "NVPLAYLIST 1";
+const STATE_MAGIC: &str = "NVLISTSTATE 1";
+
+/// High-frequency playback fields stored separately in `p<id>.state` so song switches and
+/// position saves do not rewrite the full `p<id>.txt` track listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HotState {
+    current: usize,
+    position: Duration,
+    resume: bool,
+    shuffled: bool,
+    mode: Option<crate::library::queue::Order>,
+    sort: Option<(crate::library::queue::Sort, bool)>,
+}
+
+impl HotState {
+    fn of(l: &List) -> Self {
+        Self {
+            current: l.current,
+            position: l.position,
+            resume: l.resume,
+            shuffled: l.shuffled,
+            mode: l.mode,
+            sort: l.sort,
+        }
+    }
+
+    fn apply_to(self, l: &mut List) {
+        l.current = self.current.min(l.songs.len().saturating_sub(1));
+        l.position = self.position;
+        l.resume = self.resume;
+        l.shuffled = self.shuffled;
+        l.mode = self.mode;
+        l.sort = self.sort;
+    }
+}
+
+fn state_path(p: &Path) -> PathBuf {
+    p.with_extension("state")
+}
+
+fn encode_state(h: &HotState) -> String {
+    let mut s = String::with_capacity(128);
+    s.push_str(STATE_MAGIC);
+    let _ = write!(
+        s,
+        "\nshuffled\t{}\ncurrent\t{}\nposition\t{}\nresume\t{}\n",
+        u8::from(h.shuffled),
+        h.current,
+        h.position.as_millis(),
+        u8::from(h.resume),
+    );
+    if let Some((k, desc)) = h.sort {
+        let _ = writeln!(s, "sort\t{}\t{}", k.key(), u8::from(desc));
+    }
+    if let Some(m) = h.mode {
+        let _ = writeln!(s, "mode\t{}", m.key());
+    }
+    s
+}
+
+fn decode_state(text: &str) -> Option<HotState> {
+    let mut lines = text.lines();
+    if lines.next()? != STATE_MAGIC {
+        return None;
+    }
+    let mut shuffled = false;
+    let mut current = 0usize;
+    let mut position = Duration::ZERO;
+    let mut resume = false;
+    let mut sort = None;
+    let mut mode = None;
+    let (mut has_shuffled, mut has_current, mut has_position, mut has_resume) = (false, false, false, false);
+    for line in lines {
+        let (k, v) = line.split_once('\t')?;
+        match k {
+            "shuffled" => {
+                shuffled = v == "1";
+                has_shuffled = true;
+            }
+            "current" => {
+                current = v.parse().ok()?;
+                has_current = true;
+            }
+            "position" => {
+                position = Duration::from_millis(v.parse().ok()?);
+                has_position = true;
+            }
+            "resume" => {
+                resume = v == "1";
+                has_resume = true;
+            }
+            "sort" => {
+                let (sk, d) = v.split_once('\t')?;
+                sort = crate::library::queue::Sort::from_key(sk).map(|sk| (sk, d == "1"));
+            }
+            "mode" => {
+                mode = crate::library::queue::Order::from_key(v);
+            }
+            _ => return None,
+        }
+    }
+    (has_shuffled && has_current && has_position && has_resume).then_some(HotState {
+        current,
+        position,
+        resume,
+        shuffled,
+        mode,
+        sort,
+    })
+}
+
+fn cold_fingerprint(l: &List) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    l.name.hash(&mut h);
+    match &l.origin {
+        Origin::Made => 0u8.hash(&mut h),
+        Origin::Folder(p) => {
+            1u8.hash(&mut h);
+            p.hash(&mut h);
+        }
+        Origin::File(p) => {
+            2u8.hash(&mut h);
+            p.hash(&mut h);
+        }
+        Origin::Link(u) => {
+            3u8.hash(&mut h);
+            u.hash(&mut h);
+        }
+    }
+    l.order.hash(&mut h);
+    l.own.hash(&mut h);
+    l.songs.len().hash(&mut h);
+    for song in l.songs.iter() {
+        song.path.hash(&mut h);
+        song.span.map(|sp| (sp.start.as_nanos(), sp.end.map(|e| e.as_nanos()))).hash(&mut h);
+        song.name.hash(&mut h);
+        let t = &song.tags;
+        t.title.hash(&mut h);
+        t.artist.hash(&mut h);
+        t.album.hash(&mut h);
+        t.album_artist.hash(&mut h);
+        t.track.hash(&mut h);
+        t.genre.hash(&mut h);
+        t.date.hash(&mut h);
+        t.duration.map(|d| d.as_millis()).hash(&mut h);
+        song.probed.hash(&mut h);
+    }
+    h.finish()
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Origin {
@@ -47,12 +198,21 @@ impl Origin {
     pub fn rescannable(&self) -> bool {
         !matches!(self, Origin::Made)
     }
-    fn fields(&self) -> (&'static str, String) {
+    fn write_to(&self, out: &mut String) {
         match self {
-            Origin::Made => ("-", String::new()),
-            Origin::Folder(p) => ("folder", p.to_string_lossy().into_owned()),
-            Origin::File(p) => ("file", p.to_string_lossy().into_owned()),
-            Origin::Link(u) => ("link", u.clone()),
+            Origin::Made => out.push_str("-\t"),
+            Origin::Folder(p) => {
+                out.push_str("folder\t");
+                write_path(out, p);
+            }
+            Origin::File(p) => {
+                out.push_str("file\t");
+                write_path(out, p);
+            }
+            Origin::Link(u) => {
+                out.push_str("link\t");
+                write_clean(out, u);
+            }
         }
     }
     fn read(kind: &str, path: &str) -> Option<Origin> {
@@ -139,21 +299,44 @@ impl List {
     }
 }
 
-fn field(t: &str) -> String {
-    t.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+fn write_clean(out: &mut String, t: &str) {
+    if !t.chars().any(char::is_control) {
+        out.push_str(t);
+    } else {
+        for c in t.chars() {
+            out.push(if c.is_control() { ' ' } else { c });
+        }
+    }
 }
-fn opt(t: &Option<String>) -> String {
-    t.as_deref().map(field).unwrap_or_default()
+fn write_path(out: &mut String, p: &Path) {
+    match p.to_str() {
+        Some(s) => write_clean(out, s),
+        None => write_clean(out, &p.to_string_lossy()),
+    }
+}
+fn write_opt(out: &mut String, t: &Option<String>) {
+    if let Some(s) = t.as_deref() {
+        write_clean(out, s);
+    }
 }
 fn read_opt(t: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_owned())
 }
 
 pub fn encode_index(entries: &[Entry], active: Option<u32>) -> String {
-    let mut s = format!("{INDEX_MAGIC}\nactive\t{}\n", active.map(|i| i.to_string()).unwrap_or_default());
+    let mut s = String::with_capacity(32 + entries.len().saturating_mul(64));
+    s.push_str(INDEX_MAGIC);
+    s.push_str("\nactive\t");
+    if let Some(i) = active {
+        let _ = write!(s, "{i}");
+    }
+    s.push('\n');
     for e in entries {
-        let (k, p) = e.origin.fields();
-        s.push_str(&format!("list\t{}\t{}\t{k}\t{}\t{}\n", e.id, e.count, field(&p), field(&e.name)));
+        let _ = write!(s, "list\t{}\t{}\t", e.id, e.count);
+        e.origin.write_to(&mut s);
+        s.push('\t');
+        write_clean(&mut s, &e.name);
+        s.push('\n');
     }
     s
 }
@@ -166,8 +349,8 @@ pub fn decode_index(text: &str) -> Option<(Vec<Entry>, Option<u32>)> {
     let active = lines.next()?.strip_prefix("active\t")?.parse().ok();
     let mut out = Vec::new();
     for l in lines {
-        let f: Vec<&str> = l.strip_prefix("list\t")?.splitn(5, '\t').collect();
-        let [id, count, kind, path, name] = f[..] else { return None };
+        let mut f = l.strip_prefix("list\t")?.splitn(5, '\t');
+        let (id, count, kind, path, name) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
         out.push(Entry {
             id: id.parse().ok()?,
             count: count.parse().ok()?,
@@ -179,55 +362,70 @@ pub fn decode_index(text: &str) -> Option<(Vec<Entry>, Option<u32>)> {
 }
 
 pub fn encode_list(l: &List) -> String {
-    let (k, o) = l.origin.fields();
-    let mut s = format!(
-        "{LIST_MAGIC}\nname\t{}\norigin\t{k}\t{}\nshuffled\t{}\ncurrent\t{}\nposition\t{}\n",
-        field(&l.name),
-        field(&o),
+    let cap = 256 + l.songs.len().saturating_mul(200) + l.order.len().saturating_mul(6) + l.own.len().saturating_mul(6);
+    let mut s = String::with_capacity(cap);
+    s.push_str(LIST_MAGIC);
+    s.push_str("\nname\t");
+    write_clean(&mut s, &l.name);
+    s.push_str("\norigin\t");
+    l.origin.write_to(&mut s);
+    let _ = write!(
+        s,
+        "\nshuffled\t{}\ncurrent\t{}\nposition\t{}\nresume\t{}\n",
         u8::from(l.shuffled),
         l.current,
-        l.position.as_millis()
+        l.position.as_millis(),
+        u8::from(l.resume)
     );
-    s.push_str(&format!("resume\t{}\n", u8::from(l.resume)));
     if let Some((k, desc)) = l.sort {
-        s.push_str(&format!("sort\t{}\t{}\n", k.key(), u8::from(desc)));
+        let _ = writeln!(s, "sort\t{}\t{}", k.key(), u8::from(desc));
     }
     if let Some(m) = l.mode {
-        s.push_str(&format!("mode\t{}\n", m.key()));
+        let _ = writeln!(s, "mode\t{}", m.key());
     }
     for (n, ps) in [("order", &l.order), ("own", &l.own)] {
         s.push_str(n);
         for p in ps {
-            s.push_str(&format!(" {p}"));
+            let _ = write!(s, " {p}");
         }
         s.push('\n');
     }
-    let ns = |t: Option<Duration>| t.map(|t| t.as_nanos().to_string()).unwrap_or_default();
     for song in l.songs.iter() {
         let t = &song.tags;
-        let track = t
-            .track
-            .as_deref()
-            .and_then(|x| x.split('/').next())
-            .and_then(|x| x.trim().parse::<u32>().ok())
-            .map(|n| n.to_string())
-            .unwrap_or_default();
-        s.push_str(&format!(
-            "item\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            field(&song.path.to_string_lossy()),
-            ns(song.span.map(|s| s.start)),
-            ns(song.span.and_then(|s| s.end)),
-            field(&song.name),
-            opt(&t.title),
-            opt(&t.artist),
-            opt(&t.album),
-            opt(&t.album_artist),
-            track,
-            opt(&t.genre),
-            opt(&t.date),
-            t.duration.map(|d| d.as_millis().to_string()).unwrap_or_default(),
-            u8::from(song.probed)
-        ));
+        s.push_str("item\t");
+        write_path(&mut s, &song.path);
+        s.push('\t');
+        if let Some(span) = song.span {
+            let _ = write!(s, "{}", span.start.as_nanos());
+        }
+        s.push('\t');
+        if let Some(end) = song.span.and_then(|sp| sp.end) {
+            let _ = write!(s, "{}", end.as_nanos());
+        }
+        s.push('\t');
+        write_clean(&mut s, &song.name);
+        s.push('\t');
+        write_opt(&mut s, &t.title);
+        s.push('\t');
+        write_opt(&mut s, &t.artist);
+        s.push('\t');
+        write_opt(&mut s, &t.album);
+        s.push('\t');
+        write_opt(&mut s, &t.album_artist);
+        s.push('\t');
+        if let Some(n) = t.track.as_deref().and_then(|x| x.split('/').next()).and_then(|x| x.trim().parse::<u32>().ok())
+        {
+            let _ = write!(s, "{n}");
+        }
+        s.push('\t');
+        write_opt(&mut s, &t.genre);
+        s.push('\t');
+        write_opt(&mut s, &t.date);
+        s.push('\t');
+        if let Some(d) = t.duration {
+            let _ = write!(s, "{}", d.as_millis());
+        }
+        let _ = writeln!(s, "\t{}", u8::from(song.probed));
     }
     s
 }
@@ -275,11 +473,25 @@ pub fn decode_list(text: &str) -> Option<List> {
     let own = pos(lines.next(), "own")?;
     let mut songs = Vec::new();
     for l in lines {
-        let f: Vec<&str> = l.strip_prefix("item\t")?.split('\t').collect();
-        if !(12..=13).contains(&f.len()) {
+        let mut f = l.strip_prefix("item\t")?.split('\t');
+        let (path, start, end, title, tt, artist, album, aa, track, genre, date, dur) = (
+            f.next()?,
+            f.next()?,
+            f.next()?,
+            f.next()?,
+            f.next()?,
+            f.next()?,
+            f.next()?,
+            f.next()?,
+            f.next()?,
+            f.next()?,
+            f.next()?,
+            f.next()?,
+        );
+        let probed = f.next().is_some_and(|v| v == "1");
+        if f.next().is_some() {
             return None;
         }
-        let [path, start, end, title, tt, artist, album, aa, track, genre, date, dur] = f[..12] else { return None };
         let t = |x: &str| -> Option<Option<Duration>> {
             if x.is_empty() {
                 Some(None)
@@ -288,21 +500,22 @@ pub fn decode_list(text: &str) -> Option<List> {
             }
         };
         let (start, end) = (t(start)?, t(end)?);
-        let mut s = Song::new(PathBuf::from(path));
-        s.name = title.to_owned();
-        s.span = start.map(|start| Span { start, end });
-        s.tags = Tags {
-            title: read_opt(tt),
-            artist: read_opt(artist),
-            album: read_opt(album),
-            album_artist: read_opt(aa),
-            track: read_opt(track),
-            genre: read_opt(genre),
-            date: read_opt(date),
-            duration: if dur.is_empty() { None } else { Some(Duration::from_millis(dur.parse().ok()?)) },
-        };
-        s.probed = f.get(12).is_some_and(|&v| v == "1");
-        songs.push(s);
+        songs.push(Song {
+            path: PathBuf::from(path),
+            span: start.map(|start| Span { start, end }),
+            name: title.to_owned(),
+            tags: Tags {
+                title: read_opt(tt),
+                artist: read_opt(artist),
+                album: read_opt(album),
+                album_artist: read_opt(aa),
+                track: read_opt(track),
+                genre: read_opt(genre),
+                date: read_opt(date),
+                duration: if dur.is_empty() { None } else { Some(Duration::from_millis(dur.parse().ok()?)) },
+            },
+            probed,
+        });
     }
     let n = songs.len();
     let valid = |v: &Vec<usize>| v.iter().all(|&i| i < n);
@@ -333,6 +546,8 @@ enum W {
     /// A list, encoded on the writer thread: a long list's text is a sizeable job (tens of ms
     /// for 20 000 songs) and must not hold up the UI thread.
     WriteList(PathBuf, Box<List>),
+    /// Songs appended atomically to a list file on the writer thread (avoids read-modify-write races).
+    AppendList(PathBuf, String, Vec<std::sync::Arc<crate::library::Song>>),
     Delete(PathBuf),
     /// A list read and decoded, after every write asked before it, handed to its continuation.
     Read(PathBuf, Box<dyn FnOnce(Option<List>) + Send>),
@@ -353,9 +568,17 @@ pub struct Store {
     /// Each file's modification time as this process last left it: a different one on disk is
     /// someone else's edit (another tool, a sync client) and is read back in.
     seen: Seen,
+    /// Last known cold fingerprint and modification time of each `p<id>.txt`.
+    cold: ColdCache,
+    /// Last known hot state and modification time of each `p<id>.state`.
+    hot: HotCache,
 }
 
 type Seen = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, std::time::SystemTime>>>;
+type ColdCache =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, Option<std::time::SystemTime>)>>>;
+type HotCache =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, (HotState, Option<std::time::SystemTime>)>>>;
 
 fn mtime(p: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(p).ok()?.modified().ok()
@@ -373,9 +596,36 @@ fn listing(dir: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
         .collect()
 }
 
-/// A list file read and decoded (a damaged one set aside), its CUE texts repaired.
+/// A list file read and decoded (a damaged one set aside), overlaid with its `p<id>.state`
+/// sidecar when present, and its CUE texts repaired.
+#[cfg(any(test, all(feature = "test-support", windows)))]
 fn read_list(p: &Path) -> Option<List> {
     let mut l = crate::files::read_kept(p, decode_list)?;
+    let sp = state_path(p);
+    if sp.is_file() {
+        if let Some(hot) = crate::files::read_kept(&sp, decode_state) {
+            hot.apply_to(&mut l);
+        }
+    }
+    crate::library::repair_cue_text(l.songs_mut());
+    Some(l)
+}
+
+/// Like [`read_list`], also recording the cold fingerprint and hot sidecar state as they exist
+/// on disk so a subsequent hot-only save skips rewriting `p<id>.txt`.
+fn read_list_cached(p: &Path, cold: &ColdCache, hot: &HotCache) -> Option<List> {
+    let mut l = crate::files::read_kept(p, decode_list)?;
+    let cold_hash = cold_fingerprint(&l);
+    let cold_mtime = mtime(p);
+    cold.locked().insert(p.to_path_buf(), (cold_hash, cold_mtime));
+    let sp = state_path(p);
+    if sp.is_file() {
+        if let Some(h) = crate::files::read_kept(&sp, decode_state) {
+            let smtime = mtime(&sp);
+            hot.locked().insert(sp, (h.clone(), smtime));
+            h.apply_to(&mut l);
+        }
+    }
     crate::library::repair_cue_text(l.songs_mut());
     Some(l)
 }
@@ -510,6 +760,118 @@ fn write_seen(seen: &Seen, p: PathBuf, bytes: &[u8]) {
     }
 }
 
+enum PendingWrite {
+    Text(String),
+    List(Box<List>),
+}
+
+fn queue_write(pending: &mut Vec<(PathBuf, PendingWrite)>, p: PathBuf, w: PendingWrite) {
+    if let Some(i) = pending.iter().position(|(k, _)| k == &p) {
+        pending.remove(i);
+    }
+    pending.push((p, w));
+}
+
+fn write_list_parts(seen: &Seen, cold: &ColdCache, hot: &HotCache, p: &Path, l: &List) {
+    let cold_hash = cold_fingerprint(l);
+    let disk_mtime = mtime(p);
+    let skip_cold = disk_mtime.is_some() && cold.locked().get(p) == Some(&(cold_hash, disk_mtime));
+    if !skip_cold {
+        write_seen(seen, p.to_path_buf(), encode_list(l).as_bytes());
+        let new_mtime = mtime(p);
+        cold.locked().insert(p.to_path_buf(), (cold_hash, new_mtime));
+    }
+    let sp = state_path(p);
+    let hot_state = HotState::of(l);
+    let state_mtime = mtime(&sp);
+    let skip_hot =
+        state_mtime.is_some() && hot.locked().get(&sp).is_some_and(|(prev, t)| prev == &hot_state && *t == state_mtime);
+    if !skip_hot {
+        let _ = crate::files::write_atomic(&sp, encode_state(&hot_state).as_bytes());
+        let new_smtime = mtime(&sp);
+        hot.locked().insert(sp, (hot_state, new_smtime));
+    }
+}
+
+fn flush_pending(seen_w: &Seen, cold: &ColdCache, hot: &HotCache, pending: &mut Vec<(PathBuf, PendingWrite)>) {
+    for (p, w) in pending.drain(..) {
+        match w {
+            PendingWrite::Text(s) => write_seen(seen_w, p, s.as_bytes()),
+            PendingWrite::List(l) => write_list_parts(seen_w, cold, hot, &p, &l),
+        }
+    }
+}
+
+fn run_writer(rx: std::sync::mpsc::Receiver<W>, seen_w: Seen, cold: ColdCache, hot: HotCache) {
+    let mut pending: Vec<(PathBuf, PendingWrite)> = Vec::new();
+    let exec_barrier = |w: W, pending: &mut Vec<(PathBuf, PendingWrite)>| match w {
+        W::Delete(p) => {
+            pending.retain(|(k, _)| k != &p);
+            flush_pending(&seen_w, &cold, &hot, pending);
+            let sp = state_path(&p);
+            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(&sp);
+            seen_w.locked().remove(&p);
+            cold.locked().remove(&p);
+            hot.locked().remove(&sp);
+        }
+        W::AppendList(p, name, songs) => {
+            flush_pending(&seen_w, &cold, &hot, pending);
+            let list =
+                read_list_cached(&p, &cold, &hot).unwrap_or_else(|| crate::library::queue::Queue::new_empty(&name));
+            let mut q = crate::library::queue::Queue::default();
+            q.adopt(list, None);
+            q.append(songs);
+            write_list_parts(&seen_w, &cold, &hot, &p, &q.to_list());
+        }
+        W::Read(p, then) => {
+            flush_pending(&seen_w, &cold, &hot, pending);
+            then(read_list_cached(&p, &cold, &hot));
+        }
+        W::ReadIndex(p, then) => {
+            flush_pending(&seen_w, &cold, &hot, pending);
+            then(std::fs::read_to_string(p).ok().and_then(|t| decode_index(&t)).map(|(e, _)| e));
+        }
+        W::Flush(done) => {
+            flush_pending(&seen_w, &cold, &hot, pending);
+            let _ = done.send(());
+        }
+        W::Keep(p, bytes, failed) => {
+            flush_pending(&seen_w, &cold, &hot, pending);
+            if let (Err(e), Some(failed)) = (crate::files::write_atomic(&p, &bytes), failed) {
+                failed(e);
+            }
+        }
+        W::Run(work) => {
+            flush_pending(&seen_w, &cold, &hot, pending);
+            work();
+        }
+        W::Write(..) | W::WriteList(..) => unreachable!(),
+    };
+    while let Ok(first) = rx.recv() {
+        let mut w = first;
+        loop {
+            match w {
+                W::Write(p, s) => queue_write(&mut pending, p, PendingWrite::Text(s)),
+                W::WriteList(p, l) => queue_write(&mut pending, p, PendingWrite::List(l)),
+                barrier => exec_barrier(barrier, &mut pending),
+            }
+            match rx.try_recv() {
+                Ok(next) => w = next,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    flush_pending(&seen_w, &cold, &hot, &mut pending);
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    flush_pending(&seen_w, &cold, &hot, &mut pending);
+                    return;
+                }
+            }
+        }
+    }
+    flush_pending(&seen_w, &cold, &hot, &mut pending);
+}
+
 impl Store {
     pub fn open() -> Store {
         let dir = folder();
@@ -520,39 +882,17 @@ impl Store {
             dir.as_ref().and_then(|d| crate::files::read_kept(&index_path(d), decode_index)).unwrap_or_default();
         let (tx, rx) = channel::<W>();
         let seen: Seen = Default::default();
+        let cold: ColdCache = Default::default();
+        let hot: HotCache = Default::default();
         if let Some(d) = &dir {
             seen.locked().extend(listing(d));
         }
-        let seen_w = seen.clone();
+        let (seen_w, cold_w, hot_w) = (seen.clone(), cold.clone(), hot.clone());
         std::thread::Builder::new()
             .name("novaplayer-store".into())
-            .spawn(move || {
-                for w in rx {
-                    match w {
-                        W::Write(p, s) => write_seen(&seen_w, p, s.as_bytes()),
-                        W::WriteList(p, l) => write_seen(&seen_w, p, encode_list(&l).as_bytes()),
-                        W::Delete(p) => {
-                            let _ = std::fs::remove_file(&p);
-                            seen_w.locked().remove(&p);
-                        }
-                        W::Read(p, then) => then(read_list(&p)),
-                        W::ReadIndex(p, then) => {
-                            then(std::fs::read_to_string(p).ok().and_then(|t| decode_index(&t)).map(|(e, _)| e))
-                        }
-                        W::Flush(done) => {
-                            let _ = done.send(());
-                        }
-                        W::Keep(p, bytes, failed) => {
-                            if let (Err(e), Some(failed)) = (crate::files::write_atomic(&p, &bytes), failed) {
-                                failed(e);
-                            }
-                        }
-                        W::Run(work) => work(),
-                    }
-                }
-            })
+            .spawn(move || run_writer(rx, seen_w, cold_w, hot_w))
             .ok();
-        Store { dir, entries, active, tx, seen }
+        Store { dir, entries, active, tx, seen, cold, hot }
     }
 
     /// Watches the folder for edits made outside this process, on its own thread, woken by the
@@ -622,6 +962,16 @@ impl Store {
         std::fs::metadata(self.path(id)?).ok()?.modified().ok()
     }
 
+    /// Appends `songs` to list `id` atomically on the store's writer thread.
+    pub fn append_songs(&mut self, id: u32, songs: Vec<std::sync::Arc<crate::library::Song>>) {
+        let Some(p) = self.path(id) else { return };
+        let Some(e) = self.entries.iter_mut().find(|e| e.id == id) else { return };
+        let name = e.name.clone();
+        e.count += songs.len();
+        self.save_index();
+        let _ = self.tx.send(W::AppendList(p, name, songs));
+    }
+
     /// Reads list `id` on the store's thread, after the writes asked before (a list just saved
     /// reads as saved): `then` gets it there (none: no such list, or it could not be read).
     pub fn read(&self, id: u32, then: impl FnOnce(Option<List>) + Send + 'static) {
@@ -689,6 +1039,20 @@ impl Store {
             let _ = self.tx.send(W::WriteList(p, Box::new(l)));
         }
         self.save_index();
+    }
+
+    /// Writes list `id` directly on the calling thread for emergency saves.
+    pub fn write_list_sync(&self, id: u32, list: &List) {
+        if let Some(p) = self.path(id) {
+            write_list_parts(&self.seen, &self.cold, &self.hot, &p, list);
+        }
+    }
+
+    /// Writes the index directly on the calling thread for emergency saves.
+    pub fn write_index_sync(&self) {
+        if let Some(d) = &self.dir {
+            write_seen(&self.seen, index_path(d), encode_index(&self.entries, self.active).as_bytes());
+        }
     }
 
     fn save_index(&self) {
@@ -793,5 +1157,149 @@ mod tests {
         assert!(decode_list(&encode_list(&untouched)).unwrap().resume, "played at zero differs from never played");
         let idx = encode_index(&[Entry { id: 3, name: "x".into(), origin: Origin::Made, count: 2 }], Some(3));
         assert_eq!(decode_index(&idx).unwrap().1, Some(3));
+    }
+
+    #[test]
+    fn writer_coalesces_writes_and_flushes_at_barrier() {
+        let dir = std::env::temp_dir().join(format!("np-store-coalesce-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("p1.txt");
+        let (tx, rx) = channel();
+        let seen: Seen = Default::default();
+        let cold: ColdCache = Default::default();
+        let hot: HotCache = Default::default();
+        let (seen_w, cold_w, hot_w) = (seen.clone(), cold.clone(), hot.clone());
+        let t = std::thread::spawn(move || run_writer(rx, seen_w, cold_w, hot_w));
+
+        let mut list1 = List { name: "old".into(), ..Default::default() };
+        list1.songs_mut().push(std::sync::Arc::new(Song::new(PathBuf::from("a.flac"))));
+        let list2 = List { name: "new".into(), ..Default::default() };
+
+        tx.send(W::Write(file.clone(), "stale".into())).unwrap();
+        tx.send(W::WriteList(file.clone(), Box::new(list1))).unwrap();
+        tx.send(W::WriteList(file.clone(), Box::new(list2))).unwrap();
+        let (read_tx, read_rx) = channel();
+        tx.send(W::Read(
+            file.clone(),
+            Box::new(move |l| {
+                let _ = read_tx.send(l);
+            }),
+        ))
+        .unwrap();
+        let got = read_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(got.name, "new");
+        assert!(got.songs.is_empty());
+
+        drop(tx);
+        t.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hot_state_writes_only_sidecar_and_keeps_legacy_fallback() {
+        let dir = std::env::temp_dir().join(format!("np-store-hotcold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("p1.txt");
+        let sidecar = state_path(&file);
+        let seen: Seen = Default::default();
+        let cold: ColdCache = Default::default();
+        let hot: HotCache = Default::default();
+
+        let mut s1 = Song::new(PathBuf::from("C:\\m\\one.flac"));
+        s1.tags.title = Some("One".into());
+        let mut s2 = Song::new(PathBuf::from("C:\\m\\two.flac"));
+        s2.tags.title = Some("Two".into());
+        let mut list = List {
+            name: "fav".into(),
+            origin: Origin::Made,
+            songs: std::sync::Arc::new(vec![s1.into(), s2.into()]),
+            order: vec![0, 1],
+            own: vec![],
+            current: 0,
+            position: Duration::from_millis(100),
+            resume: true,
+            shuffled: false,
+            mode: Some(crate::library::queue::Order::RepeatAll),
+            sort: None,
+        };
+        write_list_parts(&seen, &cold, &hot, &file, &list);
+        assert!(file.is_file() && sidecar.is_file());
+        let cold_before = std::fs::read_to_string(&file).unwrap();
+        let mtime_before = mtime(&file).unwrap();
+
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Change only hot fields: cold file must not be rewritten.
+        list.current = 1;
+        list.position = Duration::from_millis(45_678);
+        list.resume = true;
+        list.shuffled = true;
+        list.mode = Some(crate::library::queue::Order::Shuffle);
+        list.sort = Some((crate::library::queue::Sort::Artist, true));
+        write_list_parts(&seen, &cold, &hot, &file, &list);
+
+        assert_eq!(mtime(&file).unwrap(), mtime_before, "cold file mtime must not move on hot change");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), cold_before, "cold file bytes must stay unchanged");
+        assert!(std::fs::metadata(&sidecar).unwrap().len() < 1024);
+
+        // Reload merges cold + hot sidecar.
+        let reloaded = read_list(&file).unwrap();
+        assert_eq!(reloaded.name, "fav");
+        assert_eq!(reloaded.songs.len(), 2);
+        assert_eq!(reloaded.order, vec![0, 1]);
+        assert_eq!(reloaded.current, 1);
+        assert_eq!(reloaded.position, Duration::from_millis(45_678));
+        assert!(reloaded.resume && reloaded.shuffled);
+        assert_eq!(reloaded.mode, Some(crate::library::queue::Order::Shuffle));
+        assert_eq!(reloaded.sort, Some((crate::library::queue::Sort::Artist, true)));
+
+        // Legacy fallback: removing sidecar falls back to embedded fields in p1.txt.
+        std::fs::remove_file(&sidecar).unwrap();
+        let legacy = read_list(&file).unwrap();
+        assert_eq!(legacy.current, 0);
+        assert_eq!(legacy.position, Duration::from_millis(100));
+        assert_eq!(legacy.mode, Some(crate::library::queue::Order::RepeatAll));
+        assert!(!legacy.shuffled);
+        assert_eq!(legacy.sort, None);
+
+        // Cold change rewrites p1.txt and keeps hot sidecar synchronized.
+        std::thread::sleep(Duration::from_millis(30));
+        list.name = "renamed".into();
+        list.order = vec![1, 0];
+        write_list_parts(&seen, &cold, &hot, &file, &list);
+        assert_ne!(std::fs::read_to_string(&file).unwrap(), cold_before);
+        let after_cold = read_list(&file).unwrap();
+        assert_eq!(after_cold.name, "renamed");
+        assert_eq!(after_cold.order, vec![1, 0]);
+        assert_eq!(after_cold.current, 1);
+        assert_eq!(after_cold.position, Duration::from_millis(45_678));
+
+        // Reading a legacy list without sidecar seeds the cold cache so the next hot-only save
+        // still leaves p1.txt untouched.
+        std::fs::remove_file(&sidecar).unwrap();
+        let fresh_cold: ColdCache = Default::default();
+        let fresh_hot: HotCache = Default::default();
+        let mut loaded = read_list_cached(&file, &fresh_cold, &fresh_hot).unwrap();
+        let mtime_seeded = mtime(&file).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        loaded.position = Duration::from_millis(99_999);
+        write_list_parts(&seen, &fresh_cold, &fresh_hot, &file, &loaded);
+        assert_eq!(mtime(&file).unwrap(), mtime_seeded, "seeded cold cache skips rewriting legacy cold file");
+        assert_eq!(read_list(&file).unwrap().position, Duration::from_millis(99_999));
+
+        // Writer delete removes both p1.txt and p1.state.
+        let (tx, rx) = channel();
+        let t = std::thread::spawn(move || run_writer(rx, seen, fresh_cold, fresh_hot));
+        tx.send(W::Delete(file.clone())).unwrap();
+        let (done_tx, done_rx) = channel();
+        tx.send(W::Flush(done_tx)).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!file.exists());
+        assert!(!sidecar.exists());
+        drop(tx);
+        t.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

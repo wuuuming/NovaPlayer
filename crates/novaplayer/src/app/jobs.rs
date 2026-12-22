@@ -14,21 +14,58 @@ use std::sync::mpsc::Sender;
 
 /// The tasks one scope holds. Dropped with it, or by `clear` when it moves on (another song,
 /// another list, an account signed in or out), their work is cancelled and never lands.
+///
+/// Independent tasks are appended via [`Tasks::hold`]. Single-flight latest-wins tasks use
+/// [`Tasks::slot`], which drops (cancels) any prior task sharing the same slot key so stale
+/// completions cannot overwrite newer state.
 #[derive(Default)]
-pub struct Tasks(Vec<novaui::Task>);
+pub struct Tasks {
+    tasks: Vec<novaui::Task>,
+    slots: std::collections::HashMap<&'static str, (u64, novaui::Task)>,
+    next_gen: u64,
+}
 
 impl Tasks {
     /// Holds `task` (none: the work was not admitted) beside those still running.
     pub fn hold(&mut self, task: Option<novaui::Task>) {
-        self.0.retain(novaui::Task::pending);
-        self.0.extend(task);
+        self.tasks.retain(novaui::Task::pending);
+        self.tasks.extend(task);
+    }
+
+    /// Replaces the task in named slot `key`, cancelling the previous one in that slot.
+    /// Returns the new generation token assigned to this slot.
+    pub fn slot(&mut self, key: &'static str, task: Option<novaui::Task>) -> u64 {
+        self.slots.retain(|k, (_, t)| *k == key || t.pending());
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        let generation = self.next_gen;
+        match task {
+            Some(t) => {
+                self.slots.insert(key, (generation, t));
+            }
+            None => {
+                self.slots.remove(key);
+            }
+        }
+        generation
+    }
+
+    /// Whether `generation` is still the latest task installed in slot `key`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn slot_current(&self, key: &'static str, generation: u64) -> bool {
+        self.slots.get(key).is_some_and(|(g, _)| *g == generation)
     }
 
     /// The scope moved on: its work is called off.
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.tasks.clear();
+        self.slots.clear();
     }
 }
+
+pub(crate) const SLOT_PLUGINS_RESCAN: &str = "plugins.rescan";
+pub(crate) const SLOT_OUTPUTS_LIST: &str = "outputs.list";
+pub(crate) const SLOT_ACCOUNTS_READ: &str = "accounts.read";
+pub(crate) const SLOT_ONLINE_COVER: &str = "online.cover";
 
 /// A task's result, delivered as its message (`Player::event` → `Player::land`).
 pub struct Landed(pub Job);
@@ -38,20 +75,28 @@ pub struct Landed(pub Job);
 pub struct JobSender {
     tx: Sender<Job>,
     waker: Waker,
+    woken: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl JobSender {
     pub fn new(tx: Sender<Job>, waker: Waker) -> Self {
-        JobSender { tx, waker }
+        JobSender { tx, waker, woken: Arc::new(std::sync::atomic::AtomicBool::new(false)) }
     }
 
-    /// Sends `j` and wakes the UI thread. `false`: the app is gone (closing); `j` is dropped.
+    /// Sends `j` and wakes the UI thread (coalescing bursts until `ack_wake`). `false`: the app
+    /// is gone (closing); `j` is dropped.
     pub fn send(&self, j: Job) -> bool {
         let sent = self.tx.send(j).is_ok();
-        if sent {
+        if sent && !self.woken.swap(true, std::sync::atomic::Ordering::SeqCst) {
             self.waker.wake();
         }
         sent
+    }
+
+    /// Clears the coalesced wake flag before draining the inbox so a subsequent send wakes the
+    /// UI thread again.
+    pub fn ack_wake(&self) {
+        self.woken.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -261,7 +306,7 @@ impl Player {
     pub fn rescan_plugins(&mut self, ui: &mut Ui) {
         let scanner = self.plugin.registry.scanner();
         let task = ui.spawn_waiting(move |_| scanner.read(), |list| Landed(Job::Plugins(list)));
-        self.tasks.hold(Some(task));
+        self.tasks.slot(SLOT_PLUGINS_RESCAN, Some(task));
     }
 
     /// Lists the output devices again, as a task (on Linux the core asks the sound server, a
@@ -269,7 +314,7 @@ impl Player {
     /// until then.
     pub fn list_outputs(&mut self, ui: &mut Ui) {
         let task = ui.spawn_waiting(|_| crate::player_core::enumerate_output_systems(), |s| Landed(Job::Outputs(s)));
-        self.tasks.hold(Some(task));
+        self.tasks.slot(SLOT_OUTPUTS_LIST, Some(task));
     }
 
     /// Reads the installed plugins' accounts from the system's store, those not read yet, as a
@@ -278,7 +323,7 @@ impl Player {
         let ids: Vec<String> = self.plugin.registry.list.iter().map(|p| p.id()).collect();
         let acc = self.plugin.accounts.clone();
         let task = ui.spawn_waiting(move |_| acc.read(&ids), |()| Landed(Job::AccountsRead));
-        self.tasks.hold(Some(task));
+        self.tasks.slot(SLOT_ACCOUNTS_READ, Some(task));
     }
 
     /// Reads the parameters of the effect whose level the settings page shows, if it does
@@ -311,7 +356,7 @@ impl Player {
             },
             Landed,
         );
-        self.playback.tasks.hold(Some(task));
+        self.playback.tasks.slot(SLOT_ONLINE_COVER, Some(task));
     }
 
     /// The rows of the shown list that are `path` ask for their thumbnail again (its face is in
@@ -334,6 +379,7 @@ impl Player {
 
     /// What other threads reported (the inbox).
     pub(crate) fn drain_jobs(&mut self, ui: &mut Ui) {
+        self.inbox.ack_wake();
         while let Ok(j) = self.jobs_rx.try_recv() {
             self.land(ui, j);
         }
@@ -387,6 +433,8 @@ impl Player {
                             s.tags = tg.clone();
                         }
                         self.lists.shown_list.version += 1;
+                        self.lists.shown_list.content_version += 1;
+                        self.schedule_save();
                         if let Some(p) = self.lists.playing_list.as_mut() {
                             for s in
                                 p.list.songs_mut().iter_mut().filter(|s| s.path == path).map(std::sync::Arc::make_mut)
@@ -472,7 +520,7 @@ impl Player {
                         self.toast_error(ui, ui.t("toast.import-failed", &[("e", &e)]));
                     }
                 }
-                Job::AccountsRead => self.view_asks.push(ViewAsk::RefreshPlugins),
+                Job::AccountsRead => self.refresh_plugins = true,
                 Job::ListRead { list, then } => self.list_read(ui, list.map(|l| *l), *then),
                 Job::IndexRead(entries) => self.index_read(entries),
                 Job::NotKept(note) => self.toast(ui, note),
@@ -534,6 +582,7 @@ impl Player {
                     let output = &mut self.playback.output;
                     output.systems = systems;
                     output.listed = true;
+                    output.version += 1;
                     use crate::playback::output::Asked;
                     let asked = output.asked.take();
                     if asked == Some(Asked::Flyout) || self.views(|v, _| crate::views::menus::output::is_up(v)) {
@@ -569,8 +618,10 @@ impl Player {
                                 PickItem { on: !done, done, url: u.url, name: u.name, count: u.count, group: u.group }
                             })
                             .collect();
-                        self.import.set_pick(Some(crate::views::import_dialog::ImportPick { plugin, items }));
-                        self.view_asks.push(ViewAsk::ImportDialog { account: self.plugin.account_version });
+                        self.view_asks.push(ViewAsk::ImportDialog {
+                            account: self.plugin.account_version,
+                            pick: crate::views::import_dialog::ImportPick { plugin, items },
+                        });
                     }
                     Ok(_) => self.toast(ui, ui.t("toast.no-lists", &[])),
                     Err(e) => self.toast_error(ui, ui.t("toast.lists-failed", &[("e", &e)])),
@@ -588,14 +639,12 @@ impl Player {
                                 self.lists.tag_fill = None;
                                 self.fill_tags(ui);
                             }
-                            // Missing files leave; the playing one stays (`remove` keeps it).
+                            // Missing files leave; the playing one stays (`remove_many` keeps it).
                             if !gone.is_empty() {
                                 let q = &mut self.lists.shown_list;
-                                for p in (0..q.len()).rev() {
-                                    if gone.binary_search(&q.list.order[p]).is_ok() {
-                                        q.remove(p);
-                                    }
-                                }
+                                let at: Vec<usize> =
+                                    (0..q.len()).filter(|&p| gone.binary_search(&q.list.order[p]).is_ok()).collect();
+                                q.remove_many(&at);
                                 self.schedule_save();
                             }
                             fresh
@@ -616,6 +665,7 @@ impl Player {
                     if self.rows_current(list, version) {
                         if let Some(s) = self.lists.shown_list.list.song_mut(idx) {
                             s.took_tags(tags);
+                            self.lists.shown_list.content_version += 1;
                         }
                         let failed = thumb.is_none()
                             && self.lists.shown_list.list.songs.get(idx).is_some_and(|s| {
@@ -626,10 +676,50 @@ impl Player {
                         if failed {
                             self.side_panel.retry_thumb(ui.now(), idx);
                         }
-                        self.lists.shown_list.unsaved = true;
+                        self.schedule_save();
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_slot_cancels_previous_task_and_tracks_generation() {
+        let mut ui = novaui::Ui::new(64, 64, 1.0);
+        let mut tasks = Tasks::default();
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let t1 = ui.spawn_waiting(
+            move |cancel| {
+                let _ = tx1.send(());
+                while !cancel.cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                true
+            },
+            |_| (),
+        );
+        let g1 = tasks.slot("test.slot", Some(t1));
+        assert!(tasks.slot_current("test.slot", g1));
+        let _ = rx1.recv_timeout(std::time::Duration::from_secs(2));
+
+        let t2 = ui.spawn_waiting(
+            move |_| {
+                let _ = tx2.send(());
+            },
+            |()| (),
+        );
+        let g2 = tasks.slot("test.slot", Some(t2));
+        assert_ne!(g1, g2);
+        assert!(!tasks.slot_current("test.slot", g1));
+        assert!(tasks.slot_current("test.slot", g2));
+        let _ = rx2.recv_timeout(std::time::Duration::from_secs(2));
+        tasks.clear();
+        assert!(!tasks.slot_current("test.slot", g2));
     }
 }

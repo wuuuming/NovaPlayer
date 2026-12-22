@@ -52,9 +52,9 @@ batch of tags with `read_tags`' scoped pool of 2–8 threads, a batch of thumbna
 choice, a sign-in's call, the effects scan); the engine's own threads for the next song's resolve
 and a stream probe; per running plugin a reader (`plugin-<id>`) and a stderr logger (`plugin-<id>-err`);
 `plugin-fingerprint` per plugin folder hashed; a Linux keyring-write timeout thread (`plugins/accounts.rs`);
-one play-event reporter; the effects scan, which
-runs `novaplayer --scan-clap <file>` as a child per CLAP file; and player-core's own threads
-(its map §1).
+one play-event reporter; the effects scan, which runs `novaplayer --scan-clap <file>` as a child per CLAP file;
+`novaplayer-resolve` (cancellable async resolve worker in `playback/engine.rs`); and player-core's
+own threads (its map §1).
 
 ## 2. Flows
 
@@ -148,28 +148,28 @@ makes them.
 | `app/mod.rs` | `Player` (all state), `Views`/`Models` split, `ViewAsk`, `App` impl, `turn`, `rescue` |
 | `app/msg.rs` | `Msg`: one message per cause and owner; `Answer`: the system's answer to a picker or clipboard read, finished by `command::answered` |
 | `app/command.rs` | `Command` (text form both ways), `Confirm`, `KEYS`, `run` |
-| `app/jobs.rs` | `Job`, `Tasks` (a scope's), `Landed`, `JobSender` (the inbox), `land`, `drain_jobs` |
+| `app/jobs.rs` | `Job`, `Tasks` (named generational slots per scope), `Landed`, `JobSender` (the inbox), `land`, `drain_jobs` |
 | `app/kept.rs` | `Kept`, `Keeping` (what is changed and when it is due), `Player::keep` |
-| `library/reading.rs` | what a lyric file's lines under each line are: `sort_layers` lays them as `roma` (a romanisation of the song's script) or `trans` |
+| `library/reading.rs` | what a lyric file's lines under each line are: static lookup tables and `sort_layers` laying them as `roma` (a romanisation of the song's script) or `trans` |
 | `app/settings.rs` | `SettingsFile` (`settings.txt`), `Player::set_setting`, the lyrics layers' file, `window_state` (`window.txt`: read by `lib.rs` for the window's bounds and by `Player::new` for the side panel, `SidePanel::restore`) |
 | `app/lyric_styles.rs` | lyric style packages: install, list, find, remove |
 | `app/query/` | `Query`: every typed word found in one of the names, as text, by reading or with a typo (`Found` ranks); `Signature` (a thing's names as bit masks: most things are passed over unfolded), `Query::narrows` (typed on: only what was found before can be found); `fold` (folding, pieces), `kana`, `hangul`, `han` (Unihan readings, `readings.z` by `tools/readings.py`), `typo` (bit-parallel edit distance) |
-| `library/mod.rs` | `Song`, `Tags`, lyrics (`Lyrics`, `Group`, layers), CUE, M3U, folder scan, `read_tags`, the colour field, cover decode, format texts |
-| `library/queue.rs` | `Queue` (a list, its position, play order, shuffle round, sort, filter), `Order`, `Sort` |
-| `library/store.rs` | playlists on disk: index and lists, `Origin`, `Entry`, `List`, the writer thread, the watcher |
+| `library/mod.rs` | `Song`, `Tags`, `CompactSong` / `CompactTags` with `intern_str`, lyrics (`Lyrics`, `Group`, layers), CUE, M3U, folder scan, `read_tags`, the colour field, cover decode, format texts |
+| `library/queue.rs` | `Queue` (a list, its position, play order, shuffle round, sort, filter, `compact`), `Order`, `Sort` |
+| `library/store.rs` | playlists on disk: index and lists, hot playback-state sidecar (`p<id>.state`) with write coalescing, `Origin`, `Entry`, `List`, the writer thread, the watcher |
 | `library/lists.rs` | `Lists` (shown and playing list), add, import from links, sync, rescan, sort, tags, save, switch |
-| `library/disk_cache.rs` | `DiskCache`: files kept by a source's key under a budget, grouped (a folder, a plugin), shared blobs by content; the index in memory from one listing |
+| `library/disk_cache.rs` | `DiskCache`: files kept by a source's key under a budget, grouped (a folder, a plugin), shared blobs by content; zero-heap in-memory index from one listing |
 | `library/index.rs` | the library index: songs' records (file stamp, words, picture), albums' pictures, pictures by content (thumbnail, face), reading ahead on its own thread |
 | `library/covers.rs` | which picture a song shows (`resolve`: chosen, file, folder), chosen covers, folder listings (images, each file's size and time) |
-| `playback/engine.rs` | `Engine`, `Cmd`, `Snapshot` (the UI copies it only after a writer advances the revision), `NextSong`, `Recover`; probes |
+| `playback/engine.rs` | `Engine`, `Cmd`, `Snapshot` (ordered with `control_seq`; the UI copies it only after a writer advances the revision; reuses `AudioStreamInfo`), `NextSong`, `Recover`, cancellable `novaplayer-resolve` worker; probes |
 | `playback/session.rs` | opening songs, the hand-over, the face's arrival and stand-in, transport actions |
-| `playback/output.rs` | `OutputChoice` (`output.txt`), `Output` (cached systems, pending menu ask, active route), device rows |
+| `playback/output.rs` | `OutputChoice` (`output.txt`), `Output` (cached systems, pending menu ask, active route, `WatchGuard` endpoint lifecycle), device rows |
 | `playback/gain.rs` | `Gain`, `KeptGain` (`volume.txt`) |
-| `playback/effects.rs` | `EffectsModel` (the CLAP chain kept), the scan and its cache |
-| `plugins/registry.rs` | manifests, `State`, enable with fingerprints, install (zip/tar reader), remove, reload |
-| `plugins/host.rs` | `Host`: child processes, calls, timeouts, restarts |
-| `plugins/client.rs` | calls by purpose, the plugin option, the face cache (`online-v4`: words and lyrics, the picture named in the library index's store), a cover's fetch (`fetch_url`, ureq: SChannel on Windows, rustls elsewhere), play events |
-| `plugins/pcm.rs` | the global `Host`, decoders and schemes by plugin, `PcmSource` into the core (`factory`) |
+| `playback/effects.rs` | `EffectsModel` (the CLAP chain kept, keyed by `EffectKey`), the scan and its cache |
+| `plugins/registry.rs` | manifests (including `provides.play_events`), `State`, enable with fingerprints, install (zip/tar reader), remove, reload |
+| `plugins/host.rs` | `Host`: child processes, calls, timeouts, restarts, `updated_credential` extraction |
+| `plugins/client.rs` | calls by purpose, credential write-back on `updated_credential`, the plugin option, the face cache (`online-v4`: words and lyrics, the picture named in the library index's store), a cover's fetch (`fetch_url`, ureq: SChannel on Windows, rustls elsewhere), `play_event` gating |
+| `plugins/pcm.rs` | the global `Host`, decoders and schemes by plugin, `provides.play_events` snapshot, `PcmSource` (`stream_id` handle with buffer pool) into the core (`factory`) |
 | `plugins/accounts.rs` | the vault (Credential Manager, Secret Service) |
 | `plugins/connect.rs` | sign-in sessions |
 | `plugins/controls.rs` | control manifests, `PROFILE`, `SLOTS`, `Context` |
@@ -180,7 +180,7 @@ makes them.
 | `views/input.rs` | events to commands: each scroller's own first (`scroll_event`), then clicks, drags, menus (a secondary press, a finger held still), keys |
 | `views/transport.rs` | the control bar (`FrameIn` from `views/present.rs`), the timed reveal over the artwork, the volume tip |
 | `views/now_playing.rs` | artwork slots and crossfade, the words' two blocks, the backdrop effect (its GPU program `views/field.wgsl`, compiled by build.rs) |
-| `views/side_panel/` | `SidePanel`: open/close and page turns (`mod.rs`), the queue's rows, scroll, drag, rails (`queue.rs`), multi-select (`select.rs`: the chosen songs, Shift's range, a sweep), lyric groups, styles, layers (`lyrics.rs`), the info page (`info.rs`) |
+| `views/side_panel/` | `SidePanel` split across five sub-domains: open/close and page turns (`mod.rs`), the queue's rows, scroll, drag, rails, and `QueueInteract` (`queue.rs`), multi-select (`select.rs`: the chosen songs, Shift's range, a sweep), lyric groups, styles, layers (`lyrics.rs`), the info page (`info.rs`) |
 | `views/menus/` | `Menus` on two novaui `Flyout`s: playlist, app, plugin, row, sort, cover, option, output, dropdown lists, the drag target; `copy.rs` (复制 › words and lyric line menus, `Player::copy`) |
 | `views/settings_page.rs` | the settings page: levels, cards, sliders, switches, `SETTINGS` |
 | `views/plugin_view.rs`, `plugin_controls.rs` | one plugin's description for both containers; mounted controls |

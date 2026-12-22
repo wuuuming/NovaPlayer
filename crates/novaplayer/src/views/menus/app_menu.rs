@@ -19,7 +19,7 @@ pub fn open_app_menu(v: &mut Views, ui: &mut Ui, m: &Models) {
     for (k, pl) in list.iter().enumerate() {
         let pv = PluginView::of(ui, m.plugin, pl, None);
         let prefix = format!("pl{k}");
-        let open = v.menus.plugin.as_deref() == Some(pv.id.as_str());
+        let open = matches!(&v.menus.side_open, Some(SideKind::Plugin(id)) if id == &pv.id);
         // The row opens the plugin's flyout (a chevron says so); why one is broken is there.
         let note = if pv.broken.is_some() { "" } else { pv.note.as_str() };
         let Some(row) =

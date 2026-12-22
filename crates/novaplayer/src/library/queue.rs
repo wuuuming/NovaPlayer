@@ -59,9 +59,17 @@ fn rand_below(n: u64) -> u64 {
 
 /// A new round of shuffle: `first`, then the rest of `order` drawn again.
 fn round_from(order: &[usize], first: usize) -> Vec<usize> {
-    let mut rest: Vec<usize> = order.iter().copied().filter(|&x| x != first).collect();
+    if order.is_empty() {
+        return Vec::new();
+    }
+    let has_first = order.contains(&first);
+    let mut rest: Vec<usize> = order.iter().copied().filter(|&x| !has_first || x != first).collect();
     shuffle(&mut rest);
-    std::iter::once(first).chain(rest).collect()
+    if has_first {
+        std::iter::once(first).chain(rest).collect()
+    } else {
+        rest
+    }
 }
 
 fn shuffle(v: &mut [usize]) {
@@ -118,8 +126,9 @@ pub struct Queue {
     pub order_version: u64,
     /// Changes on any edit (the side panel rebuilds / refilters).
     pub version: u64,
+    /// Changes only when songs or their tags change (not playback position or order edits).
+    pub content_version: u64,
     pub order_mode: Order,
-    pub unsaved: bool,
 }
 
 impl Queue {
@@ -157,12 +166,11 @@ impl Queue {
         self.id = id;
         self.order_version += 1;
         self.version += 1;
-        self.unsaved = true;
+        self.content_version += 1;
     }
 
     fn touched(&mut self) {
         self.version += 1;
-        self.unsaved = true;
     }
 
     /// The current song, as an index into the songs: the one at `pos`, the one record of which
@@ -240,6 +248,7 @@ impl Queue {
             }
         }
         self.touched();
+        self.content_version += 1;
         // Songs added to a sorted list take their place in it.
         if let Some((k, desc)) = self.sorted_by() {
             self.resort(k, desc);
@@ -310,6 +319,115 @@ impl Queue {
         self.touched();
     }
 
+    /// Takes the songs at play positions `positions` out of the list in one pass. The current
+    /// song neither goes nor moves (`remove`).
+    pub fn remove_many(&mut self, positions: &[usize]) {
+        if positions.is_empty() || self.is_empty() {
+            return;
+        }
+        let mut drop_pos = vec![false; self.len()];
+        let mut dropped_any = false;
+        let mut before_pos = 0usize;
+        for &p in positions {
+            if p < self.len() && p != self.pos && !drop_pos[p] {
+                drop_pos[p] = true;
+                dropped_any = true;
+                if p < self.pos {
+                    before_pos += 1;
+                }
+            }
+        }
+        if !dropped_any {
+            return;
+        }
+        let mut drop_song = if self.list.own.is_empty() { None } else { Some(vec![false; self.list.songs.len()]) };
+        let mut keep = 0usize;
+        for (p, &drop) in drop_pos.iter().enumerate() {
+            let idx = self.list.order[p];
+            if drop {
+                if let Some(ds) = drop_song.as_mut() {
+                    if let Some(slot) = ds.get_mut(idx) {
+                        *slot = true;
+                    }
+                }
+            } else {
+                self.list.order[keep] = idx;
+                keep += 1;
+            }
+        }
+        self.list.order.truncate(keep);
+        if let Some(ds) = drop_song {
+            self.list.own.retain(|&x| !ds.get(x).copied().unwrap_or(false));
+        }
+        self.pos -= before_pos;
+        if should_compact(self.list.songs.len(), self.list.order.len()) {
+            self.compact();
+        }
+        self.touched();
+    }
+
+    /// Reclaims unreferenced song slots from `list.songs`, remapping `order`, `own`, and
+    /// `list.current` while preserving relative added order and `pos`. Returns `true` if
+    /// any dead slots were removed.
+    pub fn compact(&mut self) -> bool {
+        let total = self.list.songs.len();
+        if total == 0 {
+            return false;
+        }
+        if self.list.order.is_empty() {
+            self.list.songs_mut().clear();
+            self.list.songs_mut().shrink_to_fit();
+            self.list.own.clear();
+            self.list.current = 0;
+            self.pos = 0;
+            self.content_version += 1;
+            return true;
+        }
+        let mut alive = vec![false; total];
+        for &idx in &self.list.order {
+            if let Some(slot) = alive.get_mut(idx) {
+                *slot = true;
+            }
+        }
+        let kept = alive.iter().filter(|&&a| a).count();
+        if kept == total {
+            return false;
+        }
+        let mut remap = vec![usize::MAX; total];
+        let mut write = 0usize;
+        {
+            let songs = self.list.songs_mut();
+            for (read, &is_alive) in alive.iter().enumerate() {
+                if is_alive {
+                    remap[read] = write;
+                    if write != read {
+                        songs.swap(write, read);
+                    }
+                    write += 1;
+                }
+            }
+            songs.truncate(write);
+            if songs.capacity() > songs.len().saturating_mul(2) {
+                songs.shrink_to_fit();
+            }
+        }
+        for idx in &mut self.list.order {
+            if let Some(&new_idx) = remap.get(*idx) {
+                *idx = new_idx;
+            }
+        }
+        self.list.own.retain_mut(|idx| match remap.get(*idx).copied() {
+            Some(new_idx) if new_idx != usize::MAX => {
+                *idx = new_idx;
+                true
+            }
+            _ => false,
+        });
+        self.current_from_pos();
+        self.content_version += 1;
+        true
+    }
+
     /// Moves the song at `from` to stand at `to` of what is left.
     pub fn move_to(&mut self, from: usize, to: usize) {
         if from >= self.len() || from == to {
@@ -349,7 +467,9 @@ impl Queue {
                 // The sort is kept (unused while shuffled): it is back when the shuffle ends.
                 // Keep the user's arrangement, shuffle the rest after the current song.
                 self.list.own = self.list.order.clone();
-                self.list.order = round_from(&self.list.order, cur.unwrap_or(self.list.current));
+                if !self.list.order.is_empty() {
+                    self.list.order = round_from(&self.list.order, cur.unwrap_or(self.list.current));
+                }
             } else {
                 // The user's arrangement comes back, less the songs removed meanwhile.
                 let member = members(&self.list.order, self.list.songs.len());
@@ -374,16 +494,21 @@ impl Queue {
     /// `Sort::Added` is the order they were added in. The arrangement becomes the user's own: a
     /// shuffle ends, the current song stays current.
     pub fn sort(&mut self, key: Sort, desc: bool) {
-        if self.list.sort == Some((key, desc)) && !self.shuffling() && self.sorted(key, desc) == self.list.order {
+        let order = self.sorted(key, desc);
+        if self.list.sort == Some((key, desc)) && !self.shuffling() && order == self.list.order {
             return;
         }
-        self.resort(key, desc);
+        self.apply_sort(key, desc, order);
     }
 
     /// Puts the play order in `key` order (again, after tags arrived or songs were added).
     pub fn resort(&mut self, key: Sort, desc: bool) {
-        let cur = self.current_index();
         let order = self.sorted(key, desc);
+        self.apply_sort(key, desc, order);
+    }
+
+    fn apply_sort(&mut self, key: Sort, desc: bool, order: Vec<usize>) {
+        let cur = self.current_index();
         self.list.sort = Some((key, desc));
         if order == self.list.order && !self.shuffling() {
             return;
@@ -483,10 +608,48 @@ fn names(s: &Song) -> impl Iterator<Item = &str> {
     [Some(s.title()), s.tags.artist.as_deref(), s.tags.album.as_deref()].into_iter().flatten()
 }
 
+/// Returns whether dead slots exceed 25% on a list large enough to warrant compaction.
+fn should_compact(total: usize, live: usize) -> bool {
+    total >= 64 && live.saturating_mul(4) < total.saturating_mul(3)
+}
+
 /// Each song's names' `Signature`, by song index: made once for a list, kept while words are
 /// typed over it (`filter`).
 pub fn signatures(songs: &[std::sync::Arc<Song>]) -> Vec<crate::app::query::Signature> {
     songs.iter().map(|s| crate::app::query::Signature::of(names(s))).collect()
+}
+
+/// Recomputes the cached signature for a single song index (extending the slice when needed).
+#[allow(dead_code)]
+pub fn update_signature(sigs: &mut Vec<crate::app::query::Signature>, songs: &[std::sync::Arc<Song>], idx: usize) {
+    let Some(song) = songs.get(idx) else { return };
+    let sig = crate::app::query::Signature::of(names(song));
+    if idx < sigs.len() {
+        sigs[idx] = sig;
+    } else if idx == sigs.len() {
+        sigs.push(sig);
+    } else {
+        sigs.resize(songs.len(), crate::app::query::Signature::default());
+        sigs[idx] = sig;
+    }
+}
+
+/// Updates signatures for the specified changed song indices, or rebuilds if lengths diverge.
+#[allow(dead_code)]
+pub fn update_signatures(
+    sigs: &mut Vec<crate::app::query::Signature>,
+    songs: &[std::sync::Arc<Song>],
+    changed: &[usize],
+) {
+    if sigs.len() != songs.len() {
+        *sigs = signatures(songs);
+        return;
+    }
+    for &idx in changed {
+        if let Some(song) = songs.get(idx) {
+            sigs[idx] = crate::app::query::Signature::of(names(song));
+        }
+    }
 }
 
 /// `Queue::filter` over `songs` in play order `order`, on any thread (a search over a long list
@@ -748,5 +911,68 @@ mod tests {
         x.remove(0);
         assert_eq!(x.list.order, vec![0, 1, 2]);
         assert_eq!(x.pos, 0);
+    }
+
+    #[test]
+    fn remove_many_keeps_current_and_updates_own() {
+        let mut x = q(6);
+        x.set_pos(3);
+        x.list.own = vec![5, 4, 3, 2, 1, 0];
+        x.remove_many(&[0, 2, 3, 4, 2, 99]);
+        assert_eq!(x.list.order, vec![1, 3, 5]);
+        assert_eq!(x.list.own, vec![5, 3, 1]);
+        assert_eq!(x.pos, 1);
+        assert_eq!(x.current_index(), Some(3));
+    }
+
+    #[test]
+    fn remove_many_compacts_dead_slots_and_preserves_current_and_own() {
+        let mut x = q(100);
+        let cur_path = x.list.songs[42].path.clone();
+        x.set_pos(42);
+        x.list.own = (0..100).rev().collect();
+        let own_paths_before: Vec<PathBuf> =
+            x.list.own.iter().filter(|&&i| i % 2 == 0 || i == 42).map(|&i| x.list.songs[i].path.clone()).collect();
+        let drop_pos: Vec<usize> = (0..100).filter(|&i| i % 2 == 1 && i != 42).collect();
+        let cv_before = x.content_version;
+
+        x.remove_many(&drop_pos);
+
+        assert_eq!(x.list.order.len(), 50);
+        assert_eq!(x.list.songs.len(), 50, "dead slots reclaimed after >25% removed");
+        assert!(x.content_version > cv_before);
+        assert_eq!(x.current().unwrap().path, cur_path);
+        assert_eq!(x.list.songs[x.list.current].path, cur_path);
+        let own_paths_after: Vec<PathBuf> = x.list.own.iter().map(|&i| x.list.songs[i].path.clone()).collect();
+        assert_eq!(own_paths_after, own_paths_before);
+    }
+
+    #[test]
+    fn update_signature_matches_full_rebuild() {
+        let mut x = q(4);
+        let mut sigs = signatures(&x.list.songs);
+        x.list.song_mut(2).unwrap().tags.title = Some("周杰伦".into());
+        x.list.song_mut(2).unwrap().tags.artist = Some("Jay".into());
+        update_signatures(&mut sigs, &x.list.songs, &[2]);
+        let full = signatures(&x.list.songs);
+        let query = crate::app::query::Query::new("zjl");
+        for (i, song) in x.list.songs.iter().enumerate() {
+            assert_eq!(query.find_signed(&sigs[i], names(song)), query.find_signed(&full[i], names(song)));
+        }
+        x.list.songs_mut().push(std::sync::Arc::new(Song::new(PathBuf::from("C:\\extra.flac"))));
+        update_signature(&mut sigs, &x.list.songs, 4);
+        assert_eq!(sigs.len(), 5);
+    }
+
+    #[test]
+    fn empty_queue_shuffle_stays_empty_and_safe() {
+        let mut x = Queue::default();
+        x.set_order(Order::Shuffle);
+        assert_eq!(x.order_mode, Order::Shuffle);
+        assert!(x.list.order.is_empty());
+        assert!(x.to_list().order.is_empty());
+        assert!(round_from(&[], 0).is_empty());
+        let out = round_from(&[1, 2, 3], 99);
+        assert_eq!(out.len(), 3);
     }
 }

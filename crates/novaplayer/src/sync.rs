@@ -4,7 +4,7 @@
 //! so poisoning only happens in debug builds and tests; there the data is taken as the panicking
 //! thread left it, and the panic itself is what reports the bug.
 
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// `Mutex::lock` that takes a poisoned lock's data as it is.
 pub trait Locked<T: ?Sized> {
@@ -15,9 +15,4 @@ impl<T: ?Sized> Locked<T> for Mutex<T> {
     fn locked(&self) -> MutexGuard<'_, T> {
         self.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-/// `Condvar::wait` that takes a poisoned lock's data as it is.
-pub fn wait<'a, T>(turn: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
-    turn.wait(guard).unwrap_or_else(PoisonError::into_inner)
 }

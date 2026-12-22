@@ -44,8 +44,8 @@ pub enum ViewAsk {
     RefreshPlugins,
     /// The option flyout opens with these values.
     OptionMenu { song: u64, values: Vec<crate::plugins::client::OptionValue> },
-    /// The import dialog opens on `import.pick`, while the account is still current.
-    ImportDialog { account: u64 },
+    /// The import dialog opens with `pick`, while the account is still current.
+    ImportDialog { account: u64, pick: crate::views::import_dialog::ImportPick },
 }
 
 /// What the views own and write: the document, each view's own state. With `Models` it is
@@ -140,6 +140,10 @@ pub struct Player {
     pub pending: Option<command::Confirm>,
     /// View work asked for since the last present.
     pub view_asks: Vec<ViewAsk>,
+    /// Coalesced dirty flag for `ViewAsk::RefreshPlugins`.
+    pub refresh_plugins: bool,
+    /// Whether this player currently holds one count in `plugin.net_busy`.
+    net_busy_held: bool,
     /// `ui.strings().version()` the views' texts were last written in (`Player::relabel`).
     pub strings_seen: u64,
     /// The document's tweens (`Msg::Layout`).
@@ -235,12 +239,11 @@ impl Player {
                 wants_play: false,
                 duration_hint: None,
                 seeks_sent: 0,
+                control_seq_sent: 0,
                 error_shown: None,
                 fallback: Default::default(),
-                volume: kept_gain.gain.level,
                 kept_gain,
                 effects,
-                gain_touched: false,
                 output,
                 output_note,
                 no_device_told: 0,
@@ -283,8 +286,7 @@ impl Player {
                     },
                 ),
                 plugin_controls: Default::default(),
-                prefetch: None,
-                prefetch_waiting: None,
+                prefetch: crate::plugins::Prefetch::Idle,
                 account_tasks: Default::default(),
                 errands: Default::default(),
                 net_busy: Default::default(),
@@ -295,6 +297,8 @@ impl Player {
             },
             pending: None,
             view_asks: Vec::new(),
+            refresh_plugins: false,
+            net_busy_held: false,
             strings_seen: ui.strings().version(),
             doc_clock: ui.clock(Msg::Layout),
             presentation,
@@ -429,7 +433,7 @@ impl Player {
     pub fn plugins_changed(&mut self, ui: &mut Ui) {
         self.plugin.plugin_controls.clear();
         self.read_accounts(ui);
-        self.view_asks.push(ViewAsk::RefreshPlugins);
+        self.refresh_plugins = true;
     }
 
     /// The controls plugins add, mounted in their slots while their conditions hold. Runs on its
@@ -453,7 +457,7 @@ impl Player {
             .as_ref()
             .filter(|f| f.layers.plugin == song_plugin)
             .map_or(Vec::new(), |f| f.layers.layers.iter().map(|l| l.id.clone()).collect());
-        let ctx = crate::plugins::controls::Context { page, playing: self.playback.snap.playing, song_plugin, layers };
+        let ctx = crate::plugins::controls::Context { page, playing: self.playback.wants_play, song_plugin, layers };
         let slot = self.doc.get("slot-lyrics-tools");
         let plugin = &mut self.plugin;
         plugin.plugin_controls.sync(ui, &mut self.doc, &|| plugin.registry.controls(), &ctx, &|n| {
@@ -574,21 +578,33 @@ impl Player {
                 let followed = self.playback.handed.iter().find(|(_, n)| n.version == fresh.version).cloned();
                 if let Some((pos, next)) = followed {
                     self.show_followed(ui, pos, next);
+                    self.playback.snap.stream = None;
+                    self.playback.snap.option = None;
                 }
             }
             if fresh.version == self.playback.song_version {
                 // What changed is read off the two snapshots before the old one goes: no copy of it.
                 let stream_landed = self.playback.snap.stream.is_none() && fresh.stream.is_some();
                 let option_moved = self.playback.snap.option != fresh.option;
-                // A snapshot taken before the engine carried out the latest seek still has the old
-                // position: the bar would flash back to it. Keep the asked position until it has.
-                let stale = fresh.seeks < self.playback.seeks_sent;
-                let (pos, at) = (self.playback.snap.position, self.playback.snap.at);
+                // A snapshot taken before the engine carried out the latest transport command still
+                // has the old position or play state: preserve optimistic values until caught up.
+                let stale_seek = fresh.seeks < self.playback.seeks_sent;
+                let stale_control = fresh.control_seq < self.playback.control_seq_sent;
+                let (pos, at, playing, ended) = (
+                    self.playback.snap.position,
+                    self.playback.snap.at,
+                    self.playback.snap.playing,
+                    self.playback.snap.ended,
+                );
                 self.playback.snap = fresh;
-                if stale {
+                if stale_seek {
                     self.playback.snap.position = pos;
                     self.playback.snap.at = at;
                     self.playback.snap.ended = false;
+                }
+                if stale_control {
+                    self.playback.snap.playing = playing;
+                    self.playback.snap.ended = if stale_seek { false } else { ended };
                 }
                 if stream_landed {
                     self.merge_stream();
@@ -614,7 +630,7 @@ impl Player {
                 if self.playback.error_shown != Some(self.playback.song_version) {
                     self.playback.error_shown = Some(self.playback.song_version);
                     self.playback.engine.send(Cmd::Stop);
-                    self.toast_error(ui, ui.t("toast.play-failed", &[("e", &e.to_string())]));
+                    self.toast_error(ui, ui.t("toast.play-failed", &[("e", e.as_ref())]));
                 }
             } else if self.playback.snap.ended
                 && !was_ended
@@ -658,15 +674,24 @@ impl Player {
             self.schedule_save();
         }
         // The network is the player's while a song opens or buffers.
-        let busy = u32::from(self.playback.snap.waiting());
-        self.plugin.net_busy.store(busy, std::sync::atomic::Ordering::Relaxed);
+        let waiting = self.playback.snap.waiting();
+        if waiting != self.net_busy_held {
+            self.net_busy_held = waiting;
+            if waiting {
+                self.plugin.net_busy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.plugin.net_busy.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if self.playback.output.sync_fallback() {
+            self.show_route(ui);
+        }
         self.prefetch_thumbs(ui);
         if let Some(n) = self.playback.output_note.take() {
             self.toast(ui, n);
         }
-        self.present(ui);
         self.effects_turn(ui);
-        self.note_volume();
+        self.present(ui);
         self.note_window(ui);
         for what in self.keeping.due(ui.now()) {
             self.keep(what);
@@ -691,14 +716,6 @@ impl Player {
         }
     }
 
-    /// The volume moved (`gain_touched`): kept.
-    fn note_volume(&mut self) {
-        if std::mem::take(&mut self.playback.gain_touched) {
-            self.playback.kept_gain.set(self.playback.volume);
-            self.keeping.changed(kept::Kept::Volume);
-        }
-    }
-
     /// The effects chain changed (a parameter, an effect's state, a failure: from here, its
     /// window, the chain's thread): an effect's level shown reads its parameters again; the chain
     /// is kept (`kept::Kept::Effects`).
@@ -706,16 +723,23 @@ impl Player {
         let effects = &mut self.playback.effects;
         let changes = effects.chain.changes();
         if changes != effects.seen {
+            let delta = changes.wrapping_sub(effects.seen);
             effects.seen = changes;
-            self.keeping.changed(kept::Kept::Effects);
+            let absorbed = effects.take_host_param_writes(delta);
             // An effect came or went (one added lands from the plugin host thread): the
             // Effects page lists the chain again.
             let keys: Vec<_> = effects.chain.list().iter().map(|e| e.key).collect();
-            if keys != effects.listed {
+            let list_changed = keys != effects.listed;
+            if list_changed {
                 effects.listed = keys;
+            }
+            self.keeping.changed(kept::Kept::Effects);
+            if list_changed {
                 self.views(|v, md| crate::views::settings_page::refresh(v, ui, md));
             }
-            self.read_effect_params();
+            if list_changed || delta > absorbed {
+                self.read_effect_params();
+            }
         }
     }
 }
@@ -739,21 +763,63 @@ impl Player {
     /// queue and its position, the volume and the effects chain as they are, then waits for the
     /// store's thread to have written them. On close (`Drop`) and on a panic (`crate::crash`).
     pub fn rescue(&mut self) {
-        self.note_volume();
         self.keeping.changed(kept::Kept::Lists);
         self.keeping.changed(kept::Kept::Volume);
         self.keeping.changed(kept::Kept::Effects);
         for what in self.keeping.all() {
-            self.keep(what);
+            self.keep_sync(what);
         }
         self.lists.store.flush();
+    }
+
+    /// Writes `what` directly on the calling thread for emergency saves (`rescue`) so a dead
+    /// store thread cannot drop or stall recovery data.
+    fn keep_sync(&mut self, what: kept::Kept) {
+        let write_file = |file: Option<std::path::PathBuf>, text: String| {
+            if let Some(f) = file {
+                let _ = crate::files::write_atomic(&f, text.as_bytes());
+            }
+        };
+        match what {
+            kept::Kept::Settings => write_file(self.settings.path().map(Into::into), self.settings.text()),
+            kept::Kept::Options => {
+                write_file(crate::plugins::client::option::file(), crate::plugins::client::option::text())
+            }
+            kept::Kept::Layers => {
+                write_file(settings::layer_setting::file(), settings::layer_setting::text(&self.now_playing.layers_off))
+            }
+            kept::Kept::Volume => {
+                if let Some((f, text)) = self.playback.kept_gain.unwritten() {
+                    write_file(Some(f), text);
+                }
+            }
+            kept::Kept::Output => {
+                if let Some(f) = self.playback.output.file() {
+                    let _ = crate::files::write_atomic(f, self.playback.output.choice.text().as_bytes());
+                }
+            }
+            kept::Kept::Effects => {
+                if let Some(write) = self.playback.effects.writer() {
+                    write();
+                }
+            }
+            kept::Kept::Lists => self.save_sync(),
+            kept::Kept::Window => {
+                write_file(settings::window_state::file(), settings::window_state::text(&self.window_state))
+            }
+        }
     }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
         crate::crash::forget(self);
+        if self.net_busy_held {
+            self.net_busy_held = false;
+            self.plugin.net_busy.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.rescue();
+        crate::plugins::pcm::host().shutdown_all();
     }
 }
 

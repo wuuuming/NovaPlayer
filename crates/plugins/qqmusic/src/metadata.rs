@@ -7,8 +7,10 @@ impl Client {
     /// lyric is 3DES-encrypted hex, crypto.rs).
     /// Small covers for many songs (music.trackInfo.UniformRuleCtrl/CgiGetTrackInfo, 100 a
     /// request): mid → 150 px album cover URL.
-    pub fn thumbs(&self, mids: &[String], cred: Option<&Credential>) -> Vec<(String, String)> {
+    pub fn thumbs(&self, mids: &[String], cred: Option<&Credential>) -> Result<Vec<(String, String)>, String> {
         let mut out = Vec::new();
+        let mut any_ok = false;
+        let mut last_err = None;
         for batch in mids.chunks(100) {
             let n = batch.len();
             let param = json::obj(vec![
@@ -18,8 +20,15 @@ impl Client {
                 ("modify_stamp", Value::Arr(vec![Value::Num(0.0); n])),
                 ("mids", Value::Arr(batch.iter().map(|m| Value::str(m.clone())).collect())),
             ]);
-            let Ok(data) = self.musicu("music.trackInfo.UniformRuleCtrl", "CgiGetTrackInfo", param, cred, &[]) else {
-                continue;
+            let data = match self.musicu("music.trackInfo.UniformRuleCtrl", "CgiGetTrackInfo", param, cred, &[]) {
+                Ok(data) => {
+                    any_ok = true;
+                    data
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
             };
             for t in data.get("tracks").and_then(Value::as_array).into_iter().flatten() {
                 let mid = t.get("mid").and_then(Value::as_str).unwrap_or_default();
@@ -32,41 +41,50 @@ impl Client {
                 }
             }
         }
-        out
+        if !mids.is_empty() && !any_ok {
+            return Err(last_err.unwrap_or_else(|| "thumbs failed".into()));
+        }
+        Ok(out)
     }
 
-    pub fn metadata(&self, mid: &str, cred: Option<&Credential>) -> Vec<(String, Value)> {
+    pub fn metadata(&self, mid: &str, cred: Option<&Credential>) -> Result<Vec<(String, Value)>, String> {
         let mut out: Vec<(String, Value)> = Vec::new();
-        if let Ok(data) = self.musicu(
+        let mut detail_err = None;
+        match self.musicu(
             "music.pf_song_detail_svr",
             "get_song_detail_yqq",
             json::obj(vec![("song_mid", Value::str(mid))]),
             cred,
             &[],
         ) {
-            let t = data.get("track_info").cloned().unwrap_or(Value::Null);
-            let artist = t
-                .get("singer")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|x| x.get("name").and_then(Value::as_str)).collect::<Vec<_>>().join("/"))
-                .unwrap_or_default();
-            let cover = t
-                .at(&["album", "mid"])
-                .or_else(|| t.at(&["album", "pmid"]))
-                .and_then(Value::as_str)
-                .filter(|m| !m.is_empty())
-                .map(|m| format!("https://y.gtimg.cn/music/photo_new/T002R800x800M000{m}.jpg"));
-            for (k, v) in [
-                ("title", t.get("title").or_else(|| t.get("name")).and_then(Value::as_str).map(str::to_owned)),
-                ("artist", Some(artist).filter(|a| !a.is_empty())),
-                ("album", t.at(&["album", "name"]).and_then(Value::as_str).map(str::to_owned)),
-                ("date", t.get("time_public").and_then(Value::as_str).map(str::to_owned)),
-                ("cover", cover),
-            ] {
-                if let Some(v) = v {
-                    out.push((k.into(), Value::str(v)));
+            Ok(data) => {
+                let t = data.get("track_info").cloned().unwrap_or(Value::Null);
+                let artist = t
+                    .get("singer")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter().filter_map(|x| x.get("name").and_then(Value::as_str)).collect::<Vec<_>>().join("/")
+                    })
+                    .unwrap_or_default();
+                let cover = t
+                    .at(&["album", "mid"])
+                    .or_else(|| t.at(&["album", "pmid"]))
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.is_empty())
+                    .map(|m| format!("https://y.gtimg.cn/music/photo_new/T002R800x800M000{m}.jpg"));
+                for (k, v) in [
+                    ("title", t.get("title").or_else(|| t.get("name")).and_then(Value::as_str).map(str::to_owned)),
+                    ("artist", Some(artist).filter(|a| !a.is_empty())),
+                    ("album", t.at(&["album", "name"]).and_then(Value::as_str).map(str::to_owned)),
+                    ("date", t.get("time_public").and_then(Value::as_str).map(str::to_owned)),
+                    ("cover", cover),
+                ] {
+                    if let Some(v) = v {
+                        out.push((k.into(), Value::str(v)));
+                    }
                 }
             }
+            Err(e) => detail_err = Some(e),
         }
         // The legacy fcg gives plain LRC even anonymously (nobase64=1); the musicu endpoint
         // (3DES-encrypted, crypto.rs) is the fallback when the legacy one has nothing.
@@ -127,6 +145,11 @@ impl Client {
                 out.push(("layers".into(), kit::layers::translation(&t)));
             }
         }
-        out
+        if out.is_empty() {
+            if let Some(e) = detail_err {
+                return Err(e);
+            }
+        }
+        Ok(out)
     }
 }

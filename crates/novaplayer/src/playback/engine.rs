@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A song's source, the address it streams from, and the plugin option it plays in.
-type Source = (Arc<dyn AudioSourceFactory>, Option<String>, Option<(String, String)>);
+type Source = (Arc<dyn AudioSourceFactory>, Option<String>, Option<Arc<(String, String)>>);
 
 /// The source a song plays from: a decode plugin's PCM for a file it claims, else the file.
 /// For an online song, also the address its plugin gave (probed once for the info page).
@@ -24,7 +24,7 @@ fn source_for(acc: &crate::plugins::accounts::Accounts, path: &std::path::Path) 
     // An online song: ask its plugin for the address now (used once, never stored).
     if let Some((plugin, uri)) = crate::plugins::client::parse(path) {
         let st = crate::plugins::client::resolve(acc, &plugin, &uri)?;
-        let (url, q) = (st.url, st.option);
+        let (url, q) = (st.url, st.option.map(Arc::new));
         return Ok((address_source(&url), Some(url), q));
     }
     // A plugin URI with no enabled resolver is not a local file. In particular this happens
@@ -50,18 +50,71 @@ fn address_source(url: &str) -> Arc<dyn AudioSourceFactory> {
 }
 
 /// What the stream an online song plays from says of itself: codec, rate, depth, bit rate,
-/// container, size. Read once over its own connection, off the engine thread.
+/// container, size. On Windows, HTTP(S) URLs reuse `AudioPlayer::stream_info()` to avoid a
+/// second HTTP connection; local paths fall back to container probing.
+#[cfg(windows)]
 fn probe_stream(url: &str) -> Option<MediaTags> {
-    if !crate::plugins::client::is_url(url) {
-        return probe(std::path::Path::new(url));
+    if crate::plugins::client::is_url(url) {
+        return None;
     }
-    #[cfg(windows)]
-    {
-        let src = crate::player_core::UrlAudioSourceFactory::new(url, Default::default()).open().ok()?;
-        crate::player_core::probe_media_tags(src).ok()
-    }
-    #[cfg(not(windows))]
+    probe(std::path::Path::new(url))
+}
+#[cfg(not(windows))]
+fn probe_stream(url: &str) -> Option<MediaTags> {
     crate::player_core::probe_path(std::path::Path::new(url))
+}
+
+#[cfg(windows)]
+fn is_lossless_codec(codec: &str) -> bool {
+    const LOSSLESS: &[&str] = &[
+        "alac",
+        "ape",
+        "atrac3al",
+        "atrac3pal",
+        "dst",
+        "flac",
+        "mlp",
+        "mp4als",
+        "ralf",
+        "s302m",
+        "shorten",
+        "tak",
+        "truehd",
+        "tta",
+        "wavpack",
+        "wmalossless",
+    ];
+    const LOSSY_PCM: &[&str] = &["pcm_alaw", "pcm_mulaw", "pcm_vidc"];
+    LOSSLESS.contains(&codec) || (codec.starts_with("pcm_") && !LOSSY_PCM.contains(&codec))
+}
+
+#[cfg(windows)]
+fn pcm_codec_bits(codec: &str) -> Option<u8> {
+    match codec {
+        "pcm_u8" | "pcm_s8" => Some(8),
+        "pcm_s16le" | "pcm_s16be" | "pcm_u16le" | "pcm_u16be" => Some(16),
+        "pcm_s24le" | "pcm_s24be" | "pcm_u24le" | "pcm_u24be" | "pcm_s24daud" => Some(24),
+        "pcm_s32le" | "pcm_s32be" | "pcm_u32le" | "pcm_u32be" | "pcm_f32le" | "pcm_f32be" => Some(32),
+        "pcm_f64le" | "pcm_f64be" => Some(64),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn stream_info_from_player(player: &AudioPlayer) -> Option<StreamInfo> {
+    let info = player.stream_info();
+    let sample_rate = info.dsd_sample_rate.unwrap_or(info.source_sample_rate);
+    if sample_rate == 0 {
+        return None;
+    }
+    let codec = info.codec.clone();
+    let lossless = is_lossless_codec(&codec);
+    let bits = lossless.then(|| pcm_codec_bits(&codec)).flatten();
+    Some(StreamInfo {
+        resolution: Some(crate::player_core::AudioResolution { codec, sample_rate, bits, lossless, bit_rate: None }),
+        container: None,
+        file_size: None,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -127,12 +180,21 @@ pub enum Cmd {
         version: u64,
         source: Result<Source, String>,
     },
+    /// An online open/recover source resolved off the engine thread.
+    OpenResolved(Box<OpenResolved>),
     /// The player asked to be serviced (its device moved): sent by the player's own wake.
     Service,
     /// The sound device played on went (player-core's endpoint watch): the song is held paused
     /// where it was, and opened again on whatever device there is when play is pressed.
     DeviceLost,
     Quit,
+}
+
+/// Result of resolving an online open or recover request off the engine worker thread.
+pub struct OpenResolved {
+    pub open_id: u64,
+    pub version: u64,
+    pub source: Result<Source, String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -147,14 +209,17 @@ pub struct Snapshot {
     pub at: Option<Instant>,
     pub duration: Option<Duration>,
     pub ended: bool,
-    pub error: Option<String>,
+    pub error: Option<Arc<str>>,
     /// Seeks the worker has carried out: a snapshot with fewer than were sent predates the
     /// latest seek, and its position is not the one the user asked for.
     pub seeks: u64,
+    /// Play, pause, and seek commands the worker has carried out: a snapshot with fewer than were
+    /// sent predates the latest optimistic transport change.
+    pub control_seq: u64,
     /// An online song's stream as probed (resolution, container, size), once known.
     pub stream: Option<Arc<StreamInfo>>,
     /// The value of its plugin's option the song resolved at: (id, name).
-    pub option: Option<(String, String)>,
+    pub option: Option<Arc<(String, String)>>,
     /// Plays asked for that found no sound device to play on (the song stays held paused where
     /// it was): counts up over the engine's life, each one a toast.
     pub no_device: u64,
@@ -173,14 +238,14 @@ impl Snapshot {
     }
 
     /// A snapshot of a new song (`version`) carrying the engine's life counters.
-    fn fresh(version: u64, seeks: u64, no_device: u64, held: u64) -> Snapshot {
-        Snapshot { version, seeks, no_device, held, ..Default::default() }
+    fn fresh(version: u64, seeks: u64, control_seq: u64, no_device: u64, held: u64) -> Snapshot {
+        Snapshot { version, seeks, control_seq, no_device, held, ..Default::default() }
     }
 
     /// Failure is terminal, but is never successful EOF. The UI must not interpret it as
     /// permission to advance the queue. Preserve the song, position and open version for retry.
     fn fail(&mut self, error: String) {
-        self.error = Some(error);
+        self.error = Some(Arc::from(error));
         self.still();
         self.at = None;
     }
@@ -260,6 +325,8 @@ pub struct Engine {
     /// Counts the sound devices' changes (one came, went, or the default moved): a device list
     /// shown is stale when it moved.
     pub devices: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(windows)]
+    _watch: crate::player_core::WatchGuard,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -273,8 +340,22 @@ impl Engine {
         let state = Arc::new(Published::default());
         let st = state.clone();
         let devices: Arc<std::sync::atomic::AtomicU64> = Default::default();
-        {
+        #[cfg(windows)]
+        let _watch = {
             // On Windows' notification thread: only a message and a wake.
+            let (tx, devices, wake) = (Mutex::new(tx.clone()), devices.clone(), wake.clone());
+            crate::player_core::watch_outputs_guarded(Arc::new(move |e| match e {
+                crate::player_core::OutputEvent::DeviceLost => {
+                    let _ = tx.locked().send(Cmd::DeviceLost);
+                }
+                crate::player_core::OutputEvent::DevicesChanged => {
+                    devices.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    wake();
+                }
+            }))
+        };
+        #[cfg(not(windows))]
+        {
             let (tx, devices, wake) = (Mutex::new(tx.clone()), devices.clone(), wake.clone());
             crate::player_core::watch_outputs(Arc::new(move |e| match e {
                 crate::player_core::OutputEvent::DeviceLost => {
@@ -294,7 +375,15 @@ impl Engine {
                 move || worker(rx, poke, st, wake, (accounts, effects))
             })
             .expect("engine thread");
-        Engine { tx, state, seen: 0, devices, thread: Some(thread) }
+        Engine {
+            tx,
+            state,
+            seen: 0,
+            devices,
+            #[cfg(windows)]
+            _watch,
+            thread: Some(thread),
+        }
     }
     pub fn send(&self, c: Cmd) {
         let _ = self.tx.send(c);
@@ -337,9 +426,9 @@ struct Open {
     /// Whether this player has the next song (`AudioPlayer::set_next`), and the overlap it was
     /// given with.
     handed: Option<Duration>,
-    /// The last song given to it, with its address and option: what plays once the player says
-    /// it went on into it (`AudioPlayer::followed`), even if the UI has taken it back since.
-    given: Option<Given>,
+    /// Songs handed to the player (oldest first, bounded) with their resolved URL, option, and
+    /// crossfade overlap, so a rapid `Cmd::Next` replacement still matches `AudioPlayer::followed`.
+    given: Vec<Given>,
     /// `AudioPlayer::followed`, as last seen.
     followed: Option<u64>,
 }
@@ -351,7 +440,7 @@ impl Open {
         span: Option<Span>,
         (full, rate, remote): (Option<Duration>, Option<u32>, bool),
     ) -> Self {
-        Open { player, span, path, full, rate, remote, handed: None, given: None, followed: None }
+        Open { player, span, path, full, rate, remote, handed: None, given: Vec::new(), followed: None }
     }
 
     /// What is left of the song, when its length is known.
@@ -371,8 +460,8 @@ impl Open {
     }
 }
 
-/// A next song given to a player: the song, the address it resolved to, its option.
-type Given = (NextSong, Option<String>, Option<(String, String)>);
+/// A next song given to a player: the song, the address it resolved to, its option, and overlap.
+type Given = (NextSong, Option<String>, Option<Arc<(String, String)>>, Duration);
 
 /// The next song, as the engine holds it: what the UI handed over, and its source once resolved.
 struct Following {
@@ -455,30 +544,48 @@ fn connection_broke(e: &crate::player_core::AudioError, _remote: bool) -> bool {
     }
 }
 
-/// Resolves and opens `path`, seeks to `at` and plays when asked: the player, and whether it
-/// reads over a network. `first`: the open the user asked for (an online song's stream is probed
-/// once, for the info page). A failure says whether it was the sound device's (`Failed::device`).
+/// Opens an already-resolved `source`, seeks to `at`, and plays when asked.
+/// On Windows, HTTP(S) URLs populate `StreamInfo` directly from `AudioPlayer::stream_info()`
+/// instead of opening a second HTTP connection.
 #[allow(clippy::too_many_arguments)]
-fn start(
+fn open_with_source(
     st: &Arc<Published>,
     wake: &Arc<dyn Fn() + Send + Sync>,
-    (accounts, effects): (&crate::plugins::accounts::Accounts, &crate::player_core::clap::Effects),
+    effects: &crate::player_core::clap::Effects,
     player_wake: &Arc<dyn Fn() + Send + Sync>,
     (volume, replay_gain): (f32, ReplayGain),
     (version, path, span): (u64, &std::path::Path, Option<Span>),
     (at, play, full, rate): (Duration, bool, Option<Duration>, Option<u32>),
+    source: Result<Source, String>,
     first: bool,
 ) -> Result<(AudioPlayer, bool), Failed> {
-    let (factory, url, q) = source_for(accounts, path).map_err(Failed::other)?;
+    let (factory, url, q) = source.map_err(Failed::other)?;
     st.write().option = q;
     let remote = is_remote(path, url.as_ref());
-    if let (Some(url), true) = (url, first) {
-        probe_stream_for(st, wake, version, url);
+    #[cfg(not(windows))]
+    if let (Some(url), true) = (url.as_ref(), first) {
+        probe_stream_for(st, wake, version, url.clone());
     }
     let effects = Some(effects.clone());
     let options = AudioOpenOptions { duration: full, source_rate: rate, replay_gain, effects, ..Default::default() };
-    let mut p = AudioPlayer::open_with(factory, player_wake.clone(), options)
-        .map_err(|e| Failed { device: e.is_device_failure(), text: e.to_string() })?;
+    let mut p = AudioPlayer::open_with(factory, player_wake.clone(), options).map_err(|e| Failed {
+        device: e.is_device_failure(),
+        remote,
+        text: e.to_string(),
+    })?;
+    #[cfg(windows)]
+    if let (Some(url), true) = (url, first) {
+        if crate::plugins::client::is_url(&url) {
+            if let Some(info) = stream_info_from_player(&p) {
+                let mut s = st.write();
+                if s.version == version && s.stream.is_none() {
+                    s.stream = Some(Arc::new(info));
+                }
+            }
+        } else {
+            probe_stream_for(st, wake, version, url);
+        }
+    }
     p.set_volume(volume);
     if let Some(s) = span {
         p.set_stop(s.end);
@@ -486,10 +593,10 @@ fn start(
     let from = Span::offset(span) + at;
     let started = (|| {
         if !from.is_zero() {
-            p.seek(from).map_err(Failed::of)?;
+            p.seek(from).map_err(|e| Failed::of(e, remote))?;
         }
         if play {
-            p.play().map_err(Failed::of)?;
+            p.play().map_err(|e| Failed::of(e, remote))?;
         }
         Ok::<(), Failed>(())
     })();
@@ -500,44 +607,57 @@ fn start(
     Ok((p, remote))
 }
 
-/// Why `start` failed: the words, and whether the sound device was at fault (none, or one that
-/// went) rather than the song.
+/// Why `start` failed: the words, whether the sound device was at fault (none, or one that
+/// went) rather than the song, and whether the source was remote.
 struct Failed {
     text: String,
     device: bool,
+    remote: bool,
 }
 
 impl Failed {
     fn other(text: String) -> Self {
-        Failed { text, device: false }
+        Failed { text, device: false, remote: false }
     }
-    fn of(e: crate::player_core::AudioError) -> Self {
-        Failed { device: e.is_device_failure(), text: e.to_string() }
+    fn of(e: crate::player_core::AudioError, remote: bool) -> Self {
+        Failed { device: e.is_device_failure(), remote, text: e.to_string() }
     }
 }
 
-/// Holds `s` paused at `at`: a held `Recover`'s snapshot.
 /// An open and what was queued behind it → the commands to carry out, in order, and how many
-/// seeks were let go. When a newer open is queued, the open and what came before the newest
-/// are about songs already gone: of those only what is not about a song is kept (the volume,
-/// ReplayGain, a lost device, the player's service, quitting); a seek let go is still counted,
-/// as the UI counts the seeks it sent (`Snapshot::seeks`).
-fn newest_open(open: Cmd, queued: Vec<Cmd>) -> (std::collections::VecDeque<Cmd>, u64) {
-    let Some(last) = queued.iter().rposition(|c| matches!(c, Cmd::Open { .. })) else {
-        return (std::iter::once(open).chain(queued).collect(), 0);
+/// seeks and transport controls were let go. When a newer open is queued, the open and what came
+/// before the newest are about songs already gone: of those only what is not about a song is kept
+/// (the volume, ReplayGain, the player's service, quitting); a `Cmd::DeviceLost` before the
+/// newest open is dropped so the replacement song is not erroneously held paused; dropped
+/// `Play`/`Pause`/`Seek` commands are still counted so the UI's optimistic sequence stays aligned.
+fn newest_open(open: Cmd, queued: Vec<Cmd>) -> (std::collections::VecDeque<Cmd>, u64, u64) {
+    let last_stop = queued.iter().rposition(|c| matches!(c, Cmd::Stop | Cmd::Quit));
+    let last_open = queued.iter().rposition(|c| matches!(c, Cmd::Open { .. }));
+    let cutoff = match (last_open, last_stop) {
+        (Some(o), Some(s)) if s > o => s,
+        (Some(o), _) => o,
+        (None, Some(s)) => s,
+        (None, None) => return (std::iter::once(open).chain(queued).collect(), 0, 0),
     };
     let mut seeks = 0;
+    let mut controls = 0;
     let mut out = std::collections::VecDeque::new();
     for (k, c) in queued.into_iter().enumerate() {
-        let keep =
-            k >= last || matches!(c, Cmd::Volume(_) | Cmd::ReplayGain(_) | Cmd::DeviceLost | Cmd::Service | Cmd::Quit);
+        let keep = k >= cutoff || matches!(c, Cmd::Volume(_) | Cmd::ReplayGain(_) | Cmd::Service | Cmd::Quit);
         if keep {
             out.push_back(c);
-        } else if matches!(c, Cmd::Seek(_)) {
-            seeks += 1;
+        } else {
+            match c {
+                Cmd::Seek(_) => {
+                    seeks += 1;
+                    controls += 1;
+                }
+                Cmd::Play | Cmd::Pause => controls += 1,
+                _ => {}
+            }
         }
     }
-    (out, seeks)
+    (out, seeks, controls)
 }
 
 fn hold(s: &mut Snapshot, at: Duration, held: &mut u64) {
@@ -548,6 +668,50 @@ fn hold(s: &mut Snapshot, at: Duration, held: &mut u64) {
     s.still();
 }
 
+/// An online plugin resolve currently running off the worker thread.
+struct PendingOpen {
+    open_id: u64,
+    version: u64,
+    path: PathBuf,
+    span: Option<Span>,
+    at: Duration,
+    play: bool,
+    full: Option<Duration>,
+    rate: Option<u32>,
+    is_recover: bool,
+    first: bool,
+    tries: usize,
+}
+
+fn spawn_open_resolve(
+    open_id: u64,
+    version: u64,
+    path: PathBuf,
+    accounts: Arc<crate::plugins::accounts::Accounts>,
+    active_open_id: Arc<std::sync::atomic::AtomicU64>,
+    tx: Sender<Cmd>,
+) {
+    use std::sync::atomic::Ordering;
+    let _ = std::thread::Builder::new().name("novaplayer-resolve".into()).spawn(move || {
+        if active_open_id.load(Ordering::Acquire) != open_id {
+            return;
+        }
+        let source = source_for(&accounts, &path);
+        if active_open_id.load(Ordering::Acquire) != open_id {
+            return;
+        }
+        let _ = tx.send(Cmd::OpenResolved(Box::new(OpenResolved { open_id, version, source })));
+    });
+}
+
+#[allow(clippy::large_enum_variant)]
+enum WorkerState {
+    Idle,
+    Resolving(PendingOpen),
+    Active(Open),
+    Recovering(Recover),
+}
+
 fn worker(
     rx: Receiver<Cmd>,
     poke: Sender<Cmd>,
@@ -555,14 +719,17 @@ fn worker(
     wake: Arc<dyn Fn() + Send + Sync>,
     (accounts, effects): (Arc<crate::plugins::accounts::Accounts>, crate::player_core::clap::Effects),
 ) {
-    let mut cur: Option<Open> = None;
-    let mut recover: Option<Recover> = None;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let mut state = WorkerState::Idle;
     let mut following: Option<Following> = None;
     let resolved_tx = poke.clone();
+    let active_open_id = Arc::new(AtomicU64::new(0));
     let mut volume = 1.0f32;
     let mut replay_gain = ReplayGain::Off;
     let mut last_pub: Option<(bool, bool, bool)> = None;
+    let mut last_anchor: Option<(Duration, Instant)> = None;
     let mut seeks = 0u64;
+    let mut control_seq = 0u64;
     let mut no_device = 0u64;
     let mut held = 0u64;
     let player_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -570,20 +737,117 @@ fn worker(
     });
     // Commands taken off the channel ahead of their turn (`newest_open`).
     let mut backlog: std::collections::VecDeque<Cmd> = Default::default();
+    type PendingArgs = (u64, PathBuf, Option<Span>, Duration, bool, Option<Duration>, Option<u32>, bool, bool, usize);
+    type PubState = Option<(bool, bool, bool)>;
+    type AnchorState = Option<(Duration, Instant)>;
+    let finish_open = |state: &mut WorkerState,
+                       pending: PendingArgs,
+                       source: Result<Source, String>,
+                       (volume, replay_gain): (f32, ReplayGain),
+                       (seeks, control_seq, no_device, held): (u64, u64, &mut u64, &mut u64),
+                       (last_pub, last_anchor): (&mut PubState, &mut AnchorState)| {
+        let (version, path, span, at, play, full, rate, is_recover, first, tries) = pending;
+        let opened = open_with_source(
+            &st,
+            &wake,
+            &effects,
+            &player_wake,
+            (volume, replay_gain),
+            (version, &path, span),
+            (at, play, full, rate),
+            source,
+            first,
+        );
+        match opened {
+            Ok((player, remote)) => {
+                *state = WorkerState::Active(Open::new(player, path, span, (full, rate, remote)));
+                let mut s = st.write();
+                s.opening = false;
+                s.duration = shown_length(span, full);
+                s.seeks = seeks;
+                s.control_seq = control_seq;
+                if is_recover {
+                    s.position = at;
+                    s.at = Some(Instant::now());
+                    s.loading(play);
+                }
+                *last_pub = None;
+                *last_anchor = None;
+            }
+            Err(e) if e.device => {
+                let mut s = st.write();
+                s.duration = shown_length(span, full);
+                s.seeks = seeks;
+                s.control_seq = control_seq;
+                hold(&mut s, at, held);
+                if play {
+                    count_no_device(&mut s, no_device);
+                }
+                *state = WorkerState::Recovering(Recover {
+                    version,
+                    path,
+                    span,
+                    at,
+                    play: false,
+                    full,
+                    rate,
+                    remote: e.remote,
+                    tries: 0,
+                    next: None,
+                });
+            }
+            Err(e) if is_recover => {
+                let tries = tries + 1;
+                if tries >= RECOVER_PAUSES_MS.len() {
+                    *state = WorkerState::Idle;
+                    let mut s = st.write();
+                    s.seeks = seeks;
+                    s.control_seq = control_seq;
+                    s.fail(e.text);
+                } else {
+                    *state = WorkerState::Recovering(Recover {
+                        version,
+                        path,
+                        span,
+                        at,
+                        play,
+                        full,
+                        rate,
+                        remote: e.remote,
+                        tries,
+                        next: Some(Instant::now() + Duration::from_millis(RECOVER_PAUSES_MS[tries])),
+                    });
+                }
+            }
+            Err(e) => {
+                *state = WorkerState::Idle;
+                let mut s = st.write();
+                s.seeks = seeks;
+                s.control_seq = control_seq;
+                s.fail(e.text);
+            }
+        }
+        *last_pub = None;
+        *last_anchor = None;
+    };
     loop {
         // Wait for a command or the player's wake (it announces its end, buffering, failures and
         // seeks landing), else only until the player names a deadline (a lost device's ladder,
         // the drained tail) or a broken stream's next try. Playing, nothing else wakes it.
         let now = Instant::now();
         // The next song is resolved once the playing one is within `NEXT_LEAD` of its end.
-        let arm_at = match (&cur, &following) {
-            (Some(o), Some(f)) if !f.asked && o.player.is_playing() => {
+        let arm_at = match (&state, &following) {
+            (WorkerState::Active(o), Some(f)) if !f.asked && o.player.is_playing() => {
                 Some(o.left(now).map_or(now, |left| now + left.saturating_sub(NEXT_LEAD)))
             }
             _ => None,
         };
-        let deadline = cur.as_ref().and_then(|o| o.player.next_wake_at(now));
-        let deadline = [deadline, recover.as_ref().and_then(|r| r.next), arm_at].into_iter().flatten().min();
+        let deadline = match &state {
+            WorkerState::Active(o) => o.player.next_wake_at(now),
+            WorkerState::Recovering(r) => r.next,
+            WorkerState::Idle | WorkerState::Resolving(_) => None,
+        };
+        let deadline = [deadline, arm_at].into_iter().flatten().min();
         let cmd = match backlog.pop_front() {
             Some(c) => Ok(c),
             None => match deadline {
@@ -595,8 +859,10 @@ fn worker(
         // seconds; the ones before it are already gone from the face).
         let cmd = match cmd {
             Ok(open @ Cmd::Open { .. }) => {
-                let (carry, dropped_seeks) = newest_open(open, backlog.drain(..).chain(rx.try_iter()).collect());
+                let (carry, dropped_seeks, dropped_controls) =
+                    newest_open(open, backlog.drain(..).chain(rx.try_iter()).collect());
                 seeks += dropped_seeks;
+                control_seq += dropped_controls;
                 backlog = carry;
                 backlog.pop_front().ok_or(std::sync::mpsc::RecvTimeoutError::Timeout)
             }
@@ -604,71 +870,92 @@ fn worker(
         };
         let mut changed = false;
         match cmd {
-            Ok(Cmd::Quit) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(Cmd::Quit) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                active_open_id.fetch_add(1, Ordering::AcqRel);
+                break;
+            }
             Ok(Cmd::Open { version, path, span, at, play, duration, rate }) => {
-                if let Some(mut o) = cur.take() {
+                let open_id = active_open_id.fetch_add(1, Ordering::AcqRel) + 1;
+                if let WorkerState::Active(mut o) = std::mem::replace(&mut state, WorkerState::Idle) {
                     let _ = o.player.dispose();
                 }
                 {
                     let mut s = st.write();
-                    *s = Snapshot { opening: true, duration, ..Snapshot::fresh(version, seeks, no_device, held) };
+                    *s = Snapshot {
+                        opening: true,
+                        duration,
+                        position: at,
+                        playing: play,
+                        ..Snapshot::fresh(version, seeks, control_seq, no_device, held)
+                    };
                 }
                 wake();
-                recover = None;
                 // The UI hands the new song's next over after this.
                 following = None;
                 let full = duration;
-                let opened = start(
-                    &st,
-                    &wake,
-                    (&accounts, &effects),
-                    &player_wake,
-                    (volume, replay_gain),
-                    (version, &path, span),
-                    (at, play, full, rate),
-                    true,
-                );
-                match opened {
-                    Ok((player, remote)) => {
-                        cur = Some(Open::new(player, path, span, (full, rate, remote)));
-                        let mut s = st.write();
-                        s.opening = false;
-                        s.duration = shown_length(span, full);
-                    }
-                    Err(e) if e.device => {
-                        // No device to play on: held where it was asked to start, opened again
-                        // when play is pressed; a play asked for now says there is none.
-                        let mut s = st.write();
-                        s.duration = shown_length(span, full);
-                        hold(&mut s, at, &mut held);
-                        if play {
-                            count_no_device(&mut s, &mut no_device);
-                        }
-                        recover = Some(Recover {
-                            version,
-                            path,
-                            span,
-                            at,
-                            play: false,
-                            full,
-                            rate,
-                            remote: false,
-                            tries: 0,
-                            next: None,
-                        });
-                    }
-                    Err(e) => st.write().fail(e.text),
+                if crate::plugins::client::parse(&path).is_some() {
+                    state = WorkerState::Resolving(PendingOpen {
+                        open_id,
+                        version,
+                        path: path.clone(),
+                        span,
+                        at,
+                        play,
+                        full,
+                        rate,
+                        is_recover: false,
+                        first: true,
+                        tries: 0,
+                    });
+                    spawn_open_resolve(
+                        open_id,
+                        version,
+                        path,
+                        accounts.clone(),
+                        active_open_id.clone(),
+                        resolved_tx.clone(),
+                    );
+                } else {
+                    let source = source_for(&accounts, &path);
+                    finish_open(
+                        &mut state,
+                        (version, path, span, at, play, full, rate, false, true, 0),
+                        source,
+                        (volume, replay_gain),
+                        (seeks, control_seq, &mut no_device, &mut held),
+                        (&mut last_pub, &mut last_anchor),
+                    );
                 }
                 changed = true;
                 last_pub = None;
+                last_anchor = None;
+            }
+            Ok(Cmd::OpenResolved(res)) => {
+                let matches = res.open_id == active_open_id.load(Ordering::Acquire)
+                    && matches!(&state, WorkerState::Resolving(p) if p.open_id == res.open_id && p.version == res.version);
+                if matches {
+                    if let WorkerState::Resolving(p) = std::mem::replace(&mut state, WorkerState::Idle) {
+                        finish_open(
+                            &mut state,
+                            (p.version, p.path, p.span, p.at, p.play, p.full, p.rate, p.is_recover, p.first, p.tries),
+                            res.source,
+                            (volume, replay_gain),
+                            (seeks, control_seq, &mut no_device, &mut held),
+                            (&mut last_pub, &mut last_anchor),
+                        );
+                        changed = true;
+                    }
+                }
             }
             Ok(Cmd::Service) => {}
             Ok(Cmd::Next(song)) => {
                 if following.as_ref().map(|f| &f.song) != song.as_ref() {
                     following = song.map(|song| Following { song, asked: false, source: None });
-                    if let Some(o) = cur.as_mut().filter(|o| o.handed.is_some()) {
-                        o.player.set_next(None);
-                        o.handed = None;
+                    if let WorkerState::Active(o) = &mut state {
+                        if o.handed.is_some() {
+                            o.player.set_next(None);
+                            o.handed = None;
+                        }
                     }
                 }
             }
@@ -681,166 +968,253 @@ fn worker(
             }
             Ok(Cmd::DeviceLost) => {
                 // Whether the sound goes on elsewhere is the listener's to say: paused where it was.
-                if let Some(mut o) = cur.take() {
-                    let now = Instant::now();
-                    let base = Span::offset(o.span);
-                    let at = o.player.position(now).saturating_sub(base);
-                    let _ = o.player.dispose();
-                    let mut s = st.write();
-                    hold(&mut s, at, &mut held);
-                    recover = Some(Recover {
-                        version: s.version,
-                        path: o.path,
-                        span: o.span,
-                        at,
-                        play: false,
-                        full: o.full,
-                        rate: o.rate,
-                        remote: o.remote,
-                        tries: 0,
-                        next: None,
-                    });
-                } else if let Some(r) = &mut recover {
-                    r.play = false;
-                    r.next = None;
-                    hold(&mut st.write(), r.at, &mut held);
+                match std::mem::replace(&mut state, WorkerState::Idle) {
+                    WorkerState::Active(mut o) => {
+                        let now = Instant::now();
+                        let base = Span::offset(o.span);
+                        let at = o.player.position(now).saturating_sub(base);
+                        let _ = o.player.dispose();
+                        let mut s = st.write();
+                        hold(&mut s, at, &mut held);
+                        state = WorkerState::Recovering(Recover {
+                            version: s.version,
+                            path: o.path,
+                            span: o.span,
+                            at,
+                            play: false,
+                            full: o.full,
+                            rate: o.rate,
+                            remote: o.remote,
+                            tries: 0,
+                            next: None,
+                        });
+                    }
+                    WorkerState::Resolving(p) => {
+                        active_open_id.fetch_add(1, Ordering::AcqRel);
+                        let mut s = st.write();
+                        hold(&mut s, p.at, &mut held);
+                        state = WorkerState::Recovering(Recover {
+                            version: p.version,
+                            path: p.path,
+                            span: p.span,
+                            at: p.at,
+                            play: false,
+                            full: p.full,
+                            rate: p.rate,
+                            remote: true,
+                            tries: 0,
+                            next: None,
+                        });
+                    }
+                    WorkerState::Recovering(mut r) => {
+                        r.play = false;
+                        r.next = None;
+                        hold(&mut st.write(), r.at, &mut held);
+                        state = WorkerState::Recovering(r);
+                    }
+                    WorkerState::Idle => {}
                 }
                 changed = true;
                 last_pub = None;
+                last_anchor = None;
             }
             Ok(Cmd::Play) => {
-                if let Some(o) = &mut cur {
-                    if o.player.ended() {
-                        let _ = o.player.seek(Span::offset(o.span));
+                control_seq += 1;
+                match &mut state {
+                    WorkerState::Active(o) => {
+                        if o.player.ended() {
+                            let _ = o.player.seek(Span::offset(o.span));
+                        }
+                        let _ = o.player.play();
+                        last_pub = None;
+                        changed = true;
                     }
-                    let _ = o.player.play();
-                    changed = true;
-                } else if let Some(r) = &mut recover {
-                    // Loading still, and wanting to play when it is back. Held (no device): one
-                    // try now; a stream read over a network may wait out its connection too.
-                    r.play = true;
-                    if r.next.is_none() {
-                        r.next = Some(Instant::now());
-                        r.tries = if r.remote { 0 } else { RECOVER_PAUSES_MS.len() - 1 };
+                    WorkerState::Resolving(p) => {
+                        p.play = true;
+                        let mut s = st.write();
+                        s.playing = true;
+                        s.control_seq = control_seq;
+                        changed = true;
                     }
-                    st.write().loading(true);
-                    changed = true;
+                    WorkerState::Recovering(r) => {
+                        // Loading still, and wanting to play when it is back. Held (no device): one
+                        // try now; a stream read over a network may wait out its connection too.
+                        r.play = true;
+                        if r.next.is_none() {
+                            r.next = Some(Instant::now());
+                            r.tries = if r.remote { 0 } else { RECOVER_PAUSES_MS.len() - 1 };
+                        }
+                        let mut s = st.write();
+                        s.loading(true);
+                        s.control_seq = control_seq;
+                        changed = true;
+                    }
+                    WorkerState::Idle => {
+                        st.write().control_seq = control_seq;
+                        changed = true;
+                    }
                 }
             }
             Ok(Cmd::Pause) => {
-                if let Some(o) = &mut cur {
-                    let _ = o.player.pause();
-                    changed = true;
-                } else if let Some(r) = &mut recover {
-                    // Held where it was: not loading, nothing to hear.
-                    r.play = false;
-                    st.write().loading(false);
-                    changed = true;
+                control_seq += 1;
+                match &mut state {
+                    WorkerState::Active(o) => {
+                        let _ = o.player.pause();
+                        last_pub = None;
+                        changed = true;
+                    }
+                    WorkerState::Resolving(p) => {
+                        p.play = false;
+                        let mut s = st.write();
+                        s.playing = false;
+                        s.control_seq = control_seq;
+                        changed = true;
+                    }
+                    WorkerState::Recovering(r) => {
+                        // Held where it was: not loading, stop retrying in the background.
+                        r.play = false;
+                        r.next = None;
+                        let mut s = st.write();
+                        s.loading(false);
+                        s.control_seq = control_seq;
+                        changed = true;
+                    }
+                    WorkerState::Idle => {
+                        st.write().control_seq = control_seq;
+                        changed = true;
+                    }
                 }
             }
             Ok(Cmd::Seek(p)) => {
                 seeks += 1;
-                if let Some(o) = &mut cur {
-                    let base = Span::offset(o.span);
-                    let _ = o.player.seek(base + p);
-                    // A seek ends the crossfade the song came in under: the going one is not
-                    // heard any more.
-                    let mut s = st.write();
-                    s.ended = false;
-                    s.fade_in = Duration::ZERO;
-                    drop(s);
-                    // A seek into the overlap with the next song, or back out of it: the next is
-                    // given again, gaplessly or overlapping as is left now.
-                    let now = Instant::now();
-                    let asked = following.as_ref().map(|f| f.song.crossfade);
-                    if let (Some(handed), Some(asked)) = (o.handed, asked) {
-                        if o.overlap(asked, now) != handed {
-                            o.handed = None;
+                control_seq += 1;
+                match &mut state {
+                    WorkerState::Active(o) => {
+                        let base = Span::offset(o.span);
+                        let _ = o.player.seek(base + p);
+                        // A seek ends the crossfade the song came in under: the going one is not
+                        // heard any more.
+                        let now = Instant::now();
+                        let mut s = st.write();
+                        s.position = p;
+                        s.at = Some(now);
+                        s.ended = false;
+                        s.fade_in = Duration::ZERO;
+                        s.seeks = seeks;
+                        s.control_seq = control_seq;
+                        drop(s);
+                        // A seek well back out of the lead window invalidates a pre-resolved remote URL.
+                        if let Some(f) = following.as_mut() {
+                            let remote_next =
+                                f.source.as_ref().is_some_and(|(_, url, _)| is_remote(&f.song.path, url.as_ref()));
+                            if remote_next && o.left(now).is_some_and(|left| left > NEXT_LEAD) {
+                                f.asked = false;
+                                f.source = None;
+                                if o.handed.take().is_some() {
+                                    o.player.set_next(None);
+                                }
+                            } else if let Some(handed) = o.handed {
+                                if o.overlap(f.song.crossfade, now) != handed {
+                                    o.handed = None;
+                                }
+                            }
                         }
                     }
-                } else if let Some(r) = &mut recover {
-                    r.at = p;
-                    let mut s = st.write();
-                    s.position = p;
-                    s.at = Some(Instant::now());
+                    WorkerState::Resolving(pending) => {
+                        pending.at = p;
+                        let mut s = st.write();
+                        s.position = p;
+                        s.at = Some(Instant::now());
+                        s.ended = false;
+                        s.seeks = seeks;
+                        s.control_seq = control_seq;
+                    }
+                    WorkerState::Recovering(r) => {
+                        r.at = p;
+                        let mut s = st.write();
+                        s.position = p;
+                        s.at = Some(Instant::now());
+                        s.ended = false;
+                        s.seeks = seeks;
+                        s.control_seq = control_seq;
+                    }
+                    WorkerState::Idle => {
+                        let mut s = st.write();
+                        s.seeks = seeks;
+                        s.control_seq = control_seq;
+                    }
                 }
-                st.write().seeks = seeks;
+                last_anchor = None;
+                last_pub = None;
                 changed = true;
             }
             Ok(Cmd::Volume(v)) => {
                 volume = v;
-                if let Some(o) = &cur {
+                if let WorkerState::Active(o) = &state {
                     o.player.set_volume(v);
                 }
             }
             Ok(Cmd::ReplayGain(mode)) => {
                 replay_gain = mode;
-                if let Some(o) = &mut cur {
+                if let WorkerState::Active(o) = &mut state {
                     o.player.set_replay_gain(mode);
                 }
             }
             Ok(Cmd::Stop) => {
-                recover = None;
+                active_open_id.fetch_add(1, Ordering::AcqRel);
                 following = None;
-                if let Some(mut o) = cur.take() {
+                if let WorkerState::Active(mut o) = std::mem::replace(&mut state, WorkerState::Idle) {
                     let _ = o.player.dispose();
                 }
                 let mut snap = st.write();
-                *snap = Snapshot::fresh(snap.version, seeks, no_device, held);
+                *snap = Snapshot::fresh(snap.version, seeks, control_seq, no_device, held);
                 changed = true;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         // A stream that broke is opened again where it was (`Recover`).
-        if let Some(r) = &mut recover {
-            let now = Instant::now();
-            if r.next.is_some_and(|t| now >= t) {
-                let again = start(
-                    &st,
-                    &wake,
-                    (&accounts, &effects),
-                    &player_wake,
-                    (volume, replay_gain),
-                    (r.version, &r.path, r.span),
-                    (r.at, r.play, r.full, r.rate),
-                    false,
-                );
-                match again {
-                    Ok((player, remote)) => {
-                        let (at, play) = (r.at, r.play);
-                        let path = std::mem::take(&mut r.path);
-                        cur = Some(Open::new(player, path, r.span, (r.full, r.rate, remote)));
-                        recover = None;
-                        let mut s = st.write();
-                        s.position = at;
-                        s.at = Some(Instant::now());
-                        s.loading(play);
-                        last_pub = None;
-                    }
-                    Err(e) if e.device => {
-                        // No device: held where it was; a play that asked says there is none.
-                        let mut s = st.write();
-                        hold(&mut s, r.at, &mut held);
-                        if std::mem::take(&mut r.play) {
-                            count_no_device(&mut s, &mut no_device);
-                        }
-                        r.next = None;
-                    }
-                    Err(e) => {
-                        r.tries += 1;
-                        if r.tries >= RECOVER_PAUSES_MS.len() {
-                            recover = None;
-                            st.write().fail(e.text);
-                        } else {
-                            r.next = Some(Instant::now() + Duration::from_millis(RECOVER_PAUSES_MS[r.tries]));
-                        }
-                    }
+        let recover_due = matches!(&state, WorkerState::Recovering(r) if r.next.is_some_and(|t| Instant::now() >= t));
+        if recover_due {
+            if let WorkerState::Recovering(r) = std::mem::replace(&mut state, WorkerState::Idle) {
+                if crate::plugins::client::parse(&r.path).is_some() {
+                    let open_id = active_open_id.fetch_add(1, Ordering::AcqRel) + 1;
+                    state = WorkerState::Resolving(PendingOpen {
+                        open_id,
+                        version: r.version,
+                        path: r.path.clone(),
+                        span: r.span,
+                        at: r.at,
+                        play: r.play,
+                        full: r.full,
+                        rate: r.rate,
+                        is_recover: true,
+                        first: false,
+                        tries: r.tries,
+                    });
+                    spawn_open_resolve(
+                        open_id,
+                        r.version,
+                        r.path,
+                        accounts.clone(),
+                        active_open_id.clone(),
+                        resolved_tx.clone(),
+                    );
+                } else {
+                    let source = source_for(&accounts, &r.path);
+                    finish_open(
+                        &mut state,
+                        (r.version, r.path, r.span, r.at, r.play, r.full, r.rate, true, false, r.tries),
+                        source,
+                        (volume, replay_gain),
+                        (seeks, control_seq, &mut no_device, &mut held),
+                        (&mut last_pub, &mut last_anchor),
+                    );
+                    changed = true;
                 }
-                changed = true;
             }
         }
         // The next song: resolved off this thread near the end, then handed to the player.
-        if let (Some(o), Some(f)) = (&mut cur, &mut following) {
+        if let (WorkerState::Active(o), Some(f)) = (&mut state, &mut following) {
             let now = Instant::now();
             if !f.asked && o.player.is_playing() && o.left(now).is_none_or(|left| left <= NEXT_LEAD) {
                 f.asked = true;
@@ -853,7 +1227,11 @@ fn worker(
             }
             if let (Some((factory, url, q)), None) = (&f.source, o.handed) {
                 let crossfade = o.overlap(f.song.crossfade, now);
-                o.given = Some((f.song.clone(), url.clone(), q.clone()));
+                o.given.retain(|(s, _, _, _)| s.version != f.song.version);
+                if o.given.len() >= 8 {
+                    o.given.remove(0);
+                }
+                o.given.push((f.song.clone(), url.clone(), q.clone(), crossfade));
                 o.player.set_next(Some(AudioNext {
                     id: f.song.version,
                     factory: factory.clone(),
@@ -866,7 +1244,7 @@ fn worker(
                 o.handed = Some(crossfade);
             }
         }
-        if let Some(o) = &mut cur {
+        if let WorkerState::Active(o) = &mut state {
             let now = Instant::now();
             if let Err(e) = o.player.service(now) {
                 // The connection dropping is loading, not failing; anything else is final. Do
@@ -874,7 +1252,7 @@ fn worker(
                 let broke = connection_broke(&e, o.remote);
                 let device = e.is_device_failure();
                 let (path, span, full, rate, remote) = (o.path.clone(), o.span, o.full, o.rate, o.remote);
-                if let Some(mut failed) = cur.take() {
+                if let WorkerState::Active(mut failed) = std::mem::replace(&mut state, WorkerState::Idle) {
                     let _ = failed.player.dispose();
                 }
                 let mut s = st.write();
@@ -882,7 +1260,7 @@ fn worker(
                     // The device went and none took it: held paused where it was.
                     let at = s.position_now();
                     hold(&mut s, at, &mut held);
-                    recover = Some(Recover {
+                    state = WorkerState::Recovering(Recover {
                         version: s.version,
                         path,
                         span,
@@ -899,7 +1277,7 @@ fn worker(
                     // play intent so recovery immediately shows loading instead of a paused bar.
                     let play = s.playing;
                     let at = s.position_now();
-                    recover = Some(Recover {
+                    state = WorkerState::Recovering(Recover {
                         version: s.version,
                         path,
                         span,
@@ -926,9 +1304,14 @@ fn worker(
             // UI handed it over with.
             if o.player.followed() != o.followed {
                 o.followed = o.player.followed();
-                let overlap = o.handed.take().unwrap_or_default();
-                let given = o.given.take().filter(|(song, _, _)| Some(song.version) == o.followed);
-                if let Some((song, url, q)) = given {
+                o.handed = None;
+                let idx = o.followed.and_then(|v| o.given.iter().rposition(|(song, _, _, _)| song.version == v));
+                let given = idx.map(|i| {
+                    let g = o.given.remove(i);
+                    o.given.drain(..i);
+                    g
+                });
+                if let Some((song, url, q, overlap)) = given {
                     if following.as_ref().is_some_and(|f| f.song == song) {
                         following = None;
                     }
@@ -941,23 +1324,51 @@ fn worker(
                     s.stream = None;
                     s.ended = false;
                     s.fade_in = overlap;
+                    #[cfg(windows)]
+                    let reused = if url.as_deref().is_some_and(crate::plugins::client::is_url) {
+                        stream_info_from_player(&o.player)
+                            .map(|info| {
+                                s.stream = Some(Arc::new(info));
+                            })
+                            .is_some()
+                    } else {
+                        false
+                    };
+                    #[cfg(not(windows))]
+                    let reused = false;
                     drop(s);
-                    if let Some(url) = url {
-                        probe_stream_for(&st, &wake, song.version, url);
+                    if !reused {
+                        if let Some(url) = url {
+                            probe_stream_for(&st, &wake, song.version, url);
+                        }
                     }
                     last_pub = None;
+                    last_anchor = None;
                     changed = true;
                 }
             }
             let base = Span::offset(o.span);
             let pos = o.player.position(now).saturating_sub(base);
             let (playing, buffering, ended) = (o.player.is_playing(), o.player.buffering(), o.player.ended());
-            let mut s = st.write();
-            s.position = pos;
-            s.at = Some(now);
-            s.doing(playing, buffering, ended);
-            if last_pub != Some((s.playing, buffering, ended)) {
-                last_pub = Some((s.playing, buffering, ended));
+            let effective_playing = playing && !ended;
+            let state_changed = last_pub != Some((effective_playing, buffering, ended));
+            let pos_changed = match last_anchor {
+                None => true,
+                Some((p0, t0)) if effective_playing && !buffering => {
+                    let expected = p0 + now.saturating_duration_since(t0);
+                    pos.abs_diff(expected) > Duration::from_millis(50)
+                }
+                Some((p0, _)) => p0 != pos,
+            };
+            if state_changed || pos_changed {
+                let mut s = st.write();
+                s.position = pos;
+                s.at = Some(now);
+                s.doing(playing, buffering, ended);
+                s.seeks = seeks;
+                s.control_seq = control_seq;
+                last_anchor = Some((pos, now));
+                last_pub = Some((effective_playing, buffering, ended));
                 changed = true;
             }
         }
@@ -965,7 +1376,7 @@ fn worker(
             wake();
         }
     }
-    if let Some(mut o) = cur.take() {
+    if let WorkerState::Active(mut o) = state {
         let _ = o.player.dispose();
     }
 }
@@ -1034,7 +1445,7 @@ mod failure_tests {
             open(5),
             Cmd::Seek(Duration::ZERO),
         ];
-        let (carry, seeks) = newest_open(open(1), queued);
+        let (carry, seeks, controls) = newest_open(open(1), queued);
         let what: Vec<String> = carry
             .iter()
             .map(|c| match c {
@@ -1046,7 +1457,8 @@ mod failure_tests {
             .collect();
         assert_eq!(what, ["volume", "open 5", "seek"]);
         assert_eq!(seeks, 1, "the seek before the newest open is counted");
-        let (alone, _) = newest_open(open(1), vec![Cmd::Pause]);
+        assert_eq!(controls, 2, "the seek and pause before the newest open are counted");
+        let (alone, _, _) = newest_open(open(1), vec![Cmd::Pause]);
         assert_eq!(alone.len(), 2, "a single open is carried out as asked");
     }
 
@@ -1115,6 +1527,45 @@ mod failure_tests {
             source_for(&Default::default(), std::path::Path::new(r"C:\Music\song.flac")).is_ok(),
             "a drive is not a URI scheme"
         );
+    }
+
+    #[test]
+    fn newest_open_skips_stale_open_when_stop_follows() {
+        let open = Cmd::Open {
+            version: 1,
+            path: PathBuf::from("a.flac"),
+            span: None,
+            at: Duration::ZERO,
+            play: true,
+            duration: None,
+            rate: None,
+        };
+        let (cmds, seeks, controls) = newest_open(open, vec![Cmd::Seek(Duration::from_secs(5)), Cmd::Stop]);
+        assert_eq!(seeks, 1);
+        assert_eq!(controls, 1);
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(cmds[0], Cmd::Stop));
+    }
+
+    #[test]
+    fn newest_open_drops_device_lost_before_newest_open() {
+        let open = |version| Cmd::Open {
+            version,
+            path: PathBuf::from(format!("song{version}.flac")),
+            span: None,
+            at: Duration::ZERO,
+            play: true,
+            duration: None,
+            rate: None,
+        };
+        let (cmds, _, _) = newest_open(open(1), vec![Cmd::DeviceLost, open(2)]);
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(cmds[0], Cmd::Open { version: 2, .. }));
+
+        let (cmds, _, _) = newest_open(open(1), vec![open(2), Cmd::DeviceLost]);
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(cmds[0], Cmd::Open { version: 2, .. }));
+        assert!(matches!(cmds[1], Cmd::DeviceLost));
     }
 }
 

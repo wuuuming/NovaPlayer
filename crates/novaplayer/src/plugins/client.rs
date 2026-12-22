@@ -19,14 +19,22 @@ use std::time::Duration;
 /// v1 lists stored songs as `plugin:<id>/<reference>`; the reference is the v2 URI.
 const LEGACY: &str = "plugin:";
 
-/// The URI of a song a plugin resolves, and that plugin.
-pub fn parse(path: &Path) -> Option<(String, String)> {
+/// Zero-allocation URI check: returns `(scheme, uri)` if `path` uses a scheme with an enabled
+/// resolver (including legacy `plugin:<id>/<uri>` entries).
+pub fn parse_ref(path: &Path) -> Option<(&str, &str)> {
     let s = path.to_str()?;
     let uri = match s.strip_prefix(LEGACY) {
         Some(rest) => rest.split_once('/')?.1,
         None => s,
     };
-    let plugin = crate::plugins::pcm::resolver_for(scheme(uri)?)?;
+    let sc = scheme(uri)?;
+    crate::plugins::pcm::has_resolver(sc).then_some((sc, uri))
+}
+
+/// The URI of a song a plugin resolves, and that plugin.
+pub fn parse(path: &Path) -> Option<(String, String)> {
+    let (sc, uri) = parse_ref(path)?;
+    let plugin = crate::plugins::pcm::resolver_for(sc)?;
     Some((plugin, uri.to_owned()))
 }
 
@@ -74,18 +82,29 @@ pub fn is_url(addr: &str) -> bool {
     addr.contains("://")
 }
 
-fn with_credential(acc: &Accounts, plugin: &str, mut params: Vec<(&'static str, Value)>) -> Vec<(&'static str, Value)> {
-    if let Some(c) = acc.credential(plugin) {
-        params.push(("credential", Value::Str(c)));
+fn ask_with_account(
+    acc: &Accounts,
+    plugin: &str,
+    call: &str,
+    mut params: Vec<(&'static str, Value)>,
+) -> Result<crate::plugins::host::Reply, String> {
+    let used = acc.credential(plugin);
+    if let Some(c) = &used {
+        params.push(("credential", Value::Str(c.clone())));
     }
-    params
+    let reply = host().ask(plugin, call, &params)?;
+    if let (Some(old), Some(new)) = (used.as_deref(), reply.updated_credential()) {
+        if new != old {
+            let _ = acc.update_credential(plugin, old, new);
+        }
+    }
+    Ok(reply)
 }
 
 /// Asks `plugin` for the playlist at `url`: an M3U8 text, read as any M3U8 is.
 pub fn fetch(acc: &Accounts, plugin: &str, url: &str) -> Result<Fetched, String> {
-    let params = with_credential(acc, plugin, vec![("url", Value::Str(url.to_owned()))]);
     // A big list is many requests on the plugin's side.
-    let r = host().ask(plugin, "playlist", &params)?;
+    let r = ask_with_account(acc, plugin, "playlist", vec![("url", Value::Str(url.to_owned()))])?;
     let text = r.str("m3u8").ok_or_else(|| novaui::i18n::t("err.plugin-no-list", &[]))?;
     let list = crate::library::parse_m3u8(text, None);
     let name = list.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| novaui::i18n::t("list.online", &[]));
@@ -113,7 +132,7 @@ pub struct UserList {
 
 /// The connected account's own playlists; every url is one the plugin's `playlist` accepts.
 pub fn user_lists(acc: &Accounts, plugin: &str) -> Result<Vec<UserList>, String> {
-    let r = host().ask(plugin, "lists", &with_credential(acc, plugin, Vec::new()))?;
+    let r = ask_with_account(acc, plugin, "lists", Vec::new())?;
     let mut out = Vec::new();
     for l in r.value.get("lists").and_then(Value::as_array).into_iter().flatten() {
         let s = |k: &str| l.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
@@ -138,11 +157,11 @@ pub struct Resolved {
 /// The playable address for a song, asked for now (never stored), at the user's chosen value
 /// of the plugin's option.
 pub fn resolve(acc: &Accounts, plugin: &str, uri: &str) -> Result<Resolved, String> {
-    let mut params = with_credential(acc, plugin, vec![("uri", Value::Str(uri.to_owned()))]);
+    let mut params = vec![("uri", Value::Str(uri.to_owned()))];
     if let Some(v) = option::get(plugin) {
         params.push(("option", Value::Str(v)));
     }
-    let r = host().ask(plugin, "resolve", &params)?;
+    let r = ask_with_account(acc, plugin, "resolve", params)?;
     let url = r
         .str("url")
         .filter(|u| !u.is_empty())
@@ -163,8 +182,7 @@ pub struct OptionValue {
 
 /// The values the song comes in, as the plugin orders them (`options`).
 pub fn options(acc: &Accounts, plugin: &str, uri: &str) -> Result<Vec<OptionValue>, String> {
-    let params = with_credential(acc, plugin, vec![("uri", Value::Str(uri.to_owned()))]);
-    let r = host().ask(plugin, "options", &params)?;
+    let r = ask_with_account(acc, plugin, "options", vec![("uri", Value::Str(uri.to_owned()))])?;
     Ok(r.value
         .get("values")
         .and_then(Value::as_array)
@@ -314,7 +332,7 @@ pub enum Words {
 /// The song's words and lyrics: kept, or asked of its plugin (the picture is fetched after, by
 /// `face_cover`: the words need not wait for it).
 pub fn face_words(song: &Song, refresh: bool) -> Option<Words> {
-    parse(&song.path)?;
+    parse_ref(&song.path)?;
     if !refresh {
         if let Some(f) = cache::read(&song.path) {
             return Some(Words::Kept(merge(song, f)));
@@ -338,9 +356,12 @@ pub fn face_cover(path: &Path, mut info: TrackInfo, cover_at: Option<String>) ->
 
 /// A control's `plugin.<name>`: the plugin's `command` call. → (toast, refresh the face).
 pub fn command(acc: &Accounts, plugin: &str, name: &str, uri: &str) -> Result<(Option<String>, bool), String> {
-    let params =
-        with_credential(acc, plugin, vec![("name", Value::Str(name.to_owned())), ("uri", Value::Str(uri.to_owned()))]);
-    let r = host().ask(plugin, "command", &params)?;
+    let r = ask_with_account(
+        acc,
+        plugin,
+        "command",
+        vec![("name", Value::Str(name.to_owned())), ("uri", Value::Str(uri.to_owned()))],
+    )?;
     let toast = r.str("toast").filter(|t| !t.trim().is_empty()).map(str::to_owned);
     let refresh = r.value.get("refresh").and_then(Value::as_bool).unwrap_or(false);
     Ok((toast, refresh))
@@ -381,9 +402,14 @@ pub fn set_stamps(reg: &crate::plugins::registry::Registry) {
 /// Small covers for many of a plugin's songs (`thumbs`): uri → cover URL. Empty when the plugin
 /// does not offer it or the call fails.
 pub fn thumbs(acc: &Accounts, plugin: &str, uris: &[String]) -> Vec<(String, String)> {
-    let params =
-        with_credential(acc, plugin, vec![("uris", Value::Arr(uris.iter().map(|u| Value::Str(u.clone())).collect()))]);
-    let Ok(r) = host().ask(plugin, "thumbs", &params) else { return Vec::new() };
+    let Ok(r) = ask_with_account(
+        acc,
+        plugin,
+        "thumbs",
+        vec![("uris", Value::Arr(uris.iter().map(|u| Value::Str(u.clone())).collect()))],
+    ) else {
+        return Vec::new();
+    };
     let Some(Value::Obj(m)) = r.value.get("thumbs") else { return Vec::new() };
     m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect()
 }
@@ -469,7 +495,17 @@ mod cache {
 
     /// A cover as kept: at most 1040 px, re-encoded as JPEG (quality 88) when that is smaller
     /// than what came. Covers are photographs; a 7.9 MB PNG master keeps as ~200 KB.
+    /// Already-small JPEGs skip full decode/re-encode to avoid double JPEG work.
     pub fn compact(bytes: &[u8]) -> Option<Vec<u8>> {
+        if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
+            if reader.format() == Some(image::ImageFormat::Jpeg) {
+                if let Ok((w, h)) = reader.into_dimensions() {
+                    if w.max(h) <= COVER_SIDE && bytes.len() <= 512 * 1024 {
+                        return None;
+                    }
+                }
+            }
+        }
         // Bytes from a service: decoded within novaui's bounds (`image::load`).
         let img = novaui::image::load(bytes)?;
         let img = if img.width().max(img.height()) > COVER_SIDE {
@@ -648,20 +684,27 @@ fn fetch_cover(url: &str) -> Option<Vec<u8>> {
     None
 }
 
+/// Process-wide HTTP agent with connection pooling and platform TLS verification.
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        let config = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(20)));
+        // Windows: SChannel with the system's roots (Cargo.toml); elsewhere rustls with Mozilla's.
+        #[cfg(windows)]
+        let config = config.tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        );
+        ureq::Agent::new_with_config(config.build())
+    })
+}
+
 /// The bytes at an http(s) `url`, at most `max`, within 20 s; none on any failure (a status
 /// other than success among them). The same on every host (principles B5).
 fn fetch_url(url: &str, max: usize) -> Option<Vec<u8>> {
-    let config = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(20)));
-    // Windows: SChannel with the system's roots (Cargo.toml); elsewhere rustls with Mozilla's.
-    #[cfg(windows)]
-    let config = config.tls_config(
-        ureq::tls::TlsConfig::builder()
-            .provider(ureq::tls::TlsProvider::NativeTls)
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .build(),
-    );
-    let config = config.build();
-    let mut answer = ureq::Agent::new_with_config(config).get(url).call().ok()?;
+    let mut answer = http_agent().get(url).call().ok()?;
     let bytes = answer.body_mut().with_config().limit(max as u64).read_to_vec().ok()?;
     (!bytes.is_empty()).then_some(bytes)
 }
@@ -717,6 +760,9 @@ pub fn play_event(acc: &Arc<Accounts>, path: &Path, event: &'static str, positio
     type Report = (Arc<Accounts>, String, String, &'static str, Duration);
     static REPORTER: OnceLock<Mutex<Sender<Report>>> = OnceLock::new();
     let Some((plugin, reference)) = parse(path) else { return };
+    if !crate::plugins::pcm::wants_play_events(&plugin) {
+        return;
+    }
     let tx = REPORTER.get_or_init(|| {
         let (tx, rx) = channel::<Report>();
         std::thread::spawn(move || {
@@ -726,8 +772,7 @@ pub fn play_event(acc: &Arc<Accounts>, path: &Path, event: &'static str, positio
                     ("event", Value::Str(event.into())),
                     ("position", Value::Num(position.as_secs_f64())),
                 ];
-                let params = with_credential(&acc, &plugin, params);
-                let _ = host().ask(&plugin, "play_event", &params);
+                let _ = ask_with_account(&acc, &plugin, "play_event", params);
             }
         });
         Mutex::new(tx)
@@ -751,6 +796,9 @@ mod tests {
     fn uris_find_their_plugin() {
         demo();
         assert_eq!(parse(Path::new("demo:tone:440")), Some(("demo".into(), "demo:tone:440".into())));
+        assert_eq!(parse_ref(Path::new("demo:tone:440")), Some(("demo", "demo:tone:440")));
+        assert_eq!(parse_ref(Path::new("plugin:demo/demo:tone:440")), Some(("demo", "demo:tone:440")));
+        assert!(parse_ref(Path::new("D:\\Music\\a.flac")).is_none());
         // v1 lists named songs `plugin:<id>/<reference>`: the reference is the URI.
         assert_eq!(parse(Path::new("plugin:demo/demo:tone:440")), Some(("demo".into(), "demo:tone:440".into())));
         assert!(parse(Path::new("D:\\Music\\a.flac")).is_none());

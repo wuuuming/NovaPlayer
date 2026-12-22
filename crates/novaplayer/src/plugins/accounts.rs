@@ -8,17 +8,27 @@ use crate::sync::Locked;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-/// What is known of each plugin's account this run: its credential and display name, read from
-/// the store once. `None` inside: asked, not signed in; an entry not there: not read yet.
+/// What is known of each plugin's account this run, read from the store once.
+#[derive(Default)]
+enum AccountState {
+    #[default]
+    Unknown,
+    SignedOut,
+    SignedIn {
+        credential: String,
+        name: Option<String>,
+    },
+}
+
 #[derive(Default)]
 struct Known {
-    credential: Option<Option<String>>,
-    name: Option<Option<String>>,
+    state: AccountState,
+    /// Incremented on every `forget` or `save` so an older async `erase` cannot delete a newer login.
+    epoch: u64,
 }
 
 /// The accounts, one per plugin. One cache for credentials and names, so a sign-out cannot leave
-/// a name behind its credential. Owned by `Player` (`Plugins::accounts`); the tasks that call
-/// plugins get a shared handle.
+/// a name behind its credential.
 ///
 /// The system's store may wait on the user (a locked keyring's password prompt), so it is read
 /// and written only off the UI thread: the views read what is known (`name`), and the store is
@@ -26,6 +36,9 @@ struct Known {
 #[derive(Default)]
 pub struct Accounts {
     known: Mutex<HashMap<String, Known>>,
+    /// Serializes OS credential store mutations (`save`, `erase`, `update_credential`) off the
+    /// UI thread so a stale write cannot race past a later `delete`.
+    store_lock: Mutex<()>,
 }
 
 fn target(plugin: &str) -> String {
@@ -36,58 +49,171 @@ impl Accounts {
     /// The plugin's credential, if its account is signed in: read from the store the first
     /// time (off the UI thread: a plugin call's task).
     pub fn credential(&self, plugin: &str) -> Option<String> {
-        if let Some(c) = self.known.locked().get(plugin).and_then(|k| k.credential.clone()) {
-            return c;
+        let start_epoch = {
+            let map = self.known.locked();
+            match map.get(plugin) {
+                Some(k) => match &k.state {
+                    AccountState::SignedIn { credential, .. } => return Some(credential.clone()),
+                    AccountState::SignedOut => return None,
+                    AccountState::Unknown => k.epoch,
+                },
+                None => 0,
+            }
+        };
+        let pair = store::read_pair(&target(plugin));
+        let mut map = self.known.locked();
+        let entry = map.entry(plugin.to_owned()).or_default();
+        if entry.epoch == start_epoch && matches!(entry.state, AccountState::Unknown) {
+            entry.state = match pair {
+                Some((credential, name)) => AccountState::SignedIn { credential, name },
+                None => AccountState::SignedOut,
+            };
         }
-        let read = store::read(&target(plugin));
-        self.known.locked().entry(plugin.to_owned()).or_default().credential.get_or_insert(read).clone()
+        match &entry.state {
+            AccountState::SignedIn { credential, .. } => Some(credential.clone()),
+            _ => None,
+        }
     }
 
-    /// Reads the accounts of `plugins` not read yet, credential and name (a task's: the store
-    /// may wait on the user).
+    /// Reads the accounts of `plugins` not read yet, credential and name in a single store
+    /// lookup per plugin (a task's: the store may wait on the user).
     pub fn read(&self, plugins: &[String]) {
         for p in plugins {
-            if self.credential(p).is_none() {
+            let start_epoch = {
+                let map = self.known.locked();
+                match map.get(p) {
+                    Some(k) => match &k.state {
+                        AccountState::SignedOut => continue,
+                        AccountState::SignedIn { name: Some(_), .. } => continue,
+                        AccountState::Unknown | AccountState::SignedIn { name: None, .. } => k.epoch,
+                    },
+                    None => 0,
+                }
+            };
+            let pair = store::read_pair(&target(p));
+            let mut map = self.known.locked();
+            let entry = map.entry(p.to_owned()).or_default();
+            if entry.epoch != start_epoch {
                 continue;
             }
-            if self.known.locked().get(p).is_some_and(|k| k.name.is_some()) {
-                continue;
+            match (&mut entry.state, pair) {
+                (AccountState::Unknown, Some((credential, name))) => {
+                    entry.state = AccountState::SignedIn { credential, name };
+                }
+                (AccountState::Unknown, None) => {
+                    entry.state = AccountState::SignedOut;
+                }
+                (AccountState::SignedIn { name: slot @ None, .. }, Some((_, name))) => {
+                    *slot = name;
+                }
+                _ => {}
             }
-            let name = store::user(&target(p));
-            self.known.locked().entry(p.clone()).or_default().name.get_or_insert(name);
         }
     }
 
     /// Keeps `credential` for `plugin` (and the account's display name). A sign-in's task.
+    /// If `forget` runs concurrently while the store write is in flight, the stale write is
+    /// removed immediately and cached state stays signed out.
     pub fn save(&self, plugin: &str, credential: &str, account: &str) -> Result<(), String> {
-        store::write(&target(plugin), account, credential)?;
-        let known = Known { credential: Some(Some(credential.to_owned())), name: Some(Some(account.to_owned())) };
-        self.known.locked().insert(plugin.to_owned(), known);
+        let start_epoch = self.known.locked().get(plugin).map_or(0, |k| k.epoch);
+        let _io = self.store_lock.locked();
+        if self.known.locked().get(plugin).is_some_and(|k| k.epoch != start_epoch) {
+            return Ok(());
+        }
+        let target = target(plugin);
+        store::write(&target, account, credential)?;
+        let mut map = self.known.locked();
+        if map.get(plugin).is_some_and(|k| k.epoch != start_epoch) {
+            drop(map);
+            store::delete(&target);
+            return Ok(());
+        }
+        let next_epoch = start_epoch.wrapping_add(1);
+        let known = Known {
+            state: AccountState::SignedIn { credential: credential.to_owned(), name: Some(account.to_owned()) },
+            epoch: next_epoch,
+        };
+        map.insert(plugin.to_owned(), known);
         Ok(())
     }
 
-    /// The plugin's account is gone for everyone at once (a sign-out); `erase` takes it out of
-    /// the store after. The credential as known, `None` when it was never read.
-    pub fn forget(&self, plugin: &str) -> Option<Option<String>> {
-        let gone = Known { credential: Some(None), name: Some(None) };
-        self.known.locked().insert(plugin.to_owned(), gone).and_then(|k| k.credential)
+    /// Persists a refreshed credential returned by a plugin only when `expected_old` still
+    /// matches the current signed-in credential and no sign-out/sign-in superseded it.
+    pub fn update_credential(&self, plugin: &str, expected_old: &str, new_credential: &str) -> Result<bool, String> {
+        if new_credential.is_empty() || new_credential == expected_old {
+            return Ok(false);
+        }
+        let (start_epoch, account) = {
+            let map = self.known.locked();
+            match map.get(plugin) {
+                Some(Known { state: AccountState::SignedIn { credential, name }, epoch })
+                    if credential == expected_old =>
+                {
+                    (*epoch, name.clone().unwrap_or_default())
+                }
+                _ => return Ok(false),
+            }
+        };
+        let _io = self.store_lock.locked();
+        {
+            let map = self.known.locked();
+            match map.get(plugin) {
+                Some(Known { state: AccountState::SignedIn { credential, .. }, epoch })
+                    if *epoch == start_epoch && credential == expected_old => {}
+                _ => return Ok(false),
+            }
+        }
+        let target = target(plugin);
+        store::write(&target, &account, new_credential)?;
+        let mut map = self.known.locked();
+        if map.get(plugin).is_some_and(|k| k.epoch != start_epoch) {
+            drop(map);
+            store::delete(&target);
+            return Ok(false);
+        }
+        let known = Known {
+            state: AccountState::SignedIn { credential: new_credential.to_owned(), name: Some(account) },
+            epoch: start_epoch.wrapping_add(1),
+        };
+        map.insert(plugin.to_owned(), known);
+        Ok(true)
     }
 
-    /// Takes `plugin`'s account out of the store (a sign-out's task): the credential it held,
-    /// for the plugin's `connect.end` (`known`: as `forget` gave it).
-    pub fn erase(plugin: &str, known: Option<Option<String>>) -> Option<String> {
+    /// The plugin's account is gone for everyone at once (a sign-out); `erase` takes it out of
+    /// the store after. Returns `(epoch, known)` where `known` is the credential as known (`None`
+    /// when it was never read).
+    pub fn forget(&self, plugin: &str) -> (u64, Option<Option<String>>) {
+        let mut map = self.known.locked();
+        let next_epoch = map.get(plugin).map_or(1, |k| k.epoch.wrapping_add(1));
+        let gone = Known { state: AccountState::SignedOut, epoch: next_epoch };
+        let prev = map.insert(plugin.to_owned(), gone).and_then(|k| match k.state {
+            AccountState::Unknown => None,
+            AccountState::SignedOut => Some(None),
+            AccountState::SignedIn { credential, .. } => Some(Some(credential)),
+        });
+        (next_epoch, prev)
+    }
+
+    /// Takes `plugin`'s account out of the store (a sign-out's task) only if no newer sign-in has
+    /// replaced `epoch`: returns the credential it held for the plugin's `connect.end`.
+    pub fn erase(&self, plugin: &str, epoch: u64, known: Option<Option<String>>) -> Option<String> {
         let target = target(plugin);
+        let _io = self.store_lock.locked();
         let credential = known.unwrap_or_else(|| store::read(&target));
-        store::delete(&target);
+        let still_current = self.known.locked().get(plugin).is_none_or(|k| k.epoch == epoch);
+        if still_current {
+            store::delete(&target);
+        }
         credential
     }
 
     /// The signed-in account's name, for display, as read so far: never the store.
     pub fn name(&self, plugin: &str) -> Option<String> {
-        let k = self.known.locked();
-        let k = k.get(plugin)?;
-        k.credential.as_ref()?.as_ref()?;
-        k.name.clone().flatten()
+        let map = self.known.locked();
+        match &map.get(plugin)?.state {
+            AccountState::SignedIn { name, .. } => name.clone(),
+            AccountState::Unknown | AccountState::SignedOut => None,
+        }
     }
 }
 
@@ -98,10 +224,12 @@ mod os_store {
     use windows::core::{HSTRING, PWSTR};
     use windows::Win32::Security::Credentials::*;
 
-    pub fn read(target: &str) -> Option<String> {
+    /// Reads both the credential blob and the user name in a single `CredReadW` call.
+    pub fn read_pair(target: &str) -> Option<(String, Option<String>)> {
         // SAFETY: on success CredReadW points `p` at a credential it allocated, read here and
         // freed once; its blob holds `CredentialBlobSize` bytes (an empty one may be null, so it
-        // is not read). The target is a live HSTRING for the call.
+        // is not read) and UserName is a NUL-terminated string inside the credential. The target
+        // is a live HSTRING for the call.
         unsafe {
             let mut p: *mut CREDENTIALW = std::ptr::null_mut();
             CredReadW(&HSTRING::from(target), CRED_TYPE_GENERIC, 0, &mut p).ok()?;
@@ -110,22 +238,15 @@ mod os_store {
                 0 => &[][..],
                 n => std::slice::from_raw_parts(c.CredentialBlob, n),
             };
-            let t = String::from_utf8(b.to_vec()).ok();
+            let token = String::from_utf8(b.to_vec()).ok();
+            let user = c.UserName.to_string().ok().filter(|u| !u.is_empty());
             CredFree(p as *const _);
-            t
+            token.map(|t| (t, user))
         }
     }
 
-    pub fn user(target: &str) -> Option<String> {
-        // SAFETY: as in `read`; the user name is a NUL-terminated string inside the credential,
-        // copied before it is freed.
-        unsafe {
-            let mut p: *mut CREDENTIALW = std::ptr::null_mut();
-            CredReadW(&HSTRING::from(target), CRED_TYPE_GENERIC, 0, &mut p).ok()?;
-            let u = (*p).UserName.to_string().ok();
-            CredFree(p as *const _);
-            u.filter(|u| !u.is_empty())
-        }
+    pub fn read(target: &str) -> Option<String> {
+        read_pair(target).map(|(t, _)| t)
     }
 
     pub fn write(target: &str, user: &str, credential: &str) -> Result<(), String> {
@@ -193,6 +314,12 @@ mod os_store {
 
     pub fn user(target: &str) -> Option<String> {
         lookup(target, "account")
+    }
+
+    pub fn read_pair(target: &str) -> Option<(String, Option<String>)> {
+        let token = read(target)?;
+        let account = user(target);
+        Some((token, account))
     }
 
     fn store(target: &str, kind: &str, value: &str) -> Result<(), String> {
@@ -265,10 +392,15 @@ mod store {
         f(VAULT.locked().get_or_insert_with(HashMap::new))
     }
 
+    pub fn read_pair(target: &str) -> Option<(String, Option<String>)> {
+        with(|v| v.get(target).map(|(u, c)| (c.clone(), (!u.is_empty()).then(|| u.clone()))))
+    }
+
     pub fn read(target: &str) -> Option<String> {
         with(|v| v.get(target).map(|(_, c)| c.clone()))
     }
 
+    #[allow(dead_code)]
     pub fn user(target: &str) -> Option<String> {
         with(|v| v.get(target).map(|(u, _)| u.clone()))
     }
@@ -280,5 +412,38 @@ mod store {
 
     pub fn delete(target: &str) {
         with(|v| v.remove(target));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_credential_respects_expected_old_and_forget() {
+        let acc = Accounts::default();
+        let id = format!("acct-test-{}", std::process::id());
+        acc.save(&id, "old-tok", "Alice").unwrap();
+        assert_eq!(acc.credential(&id).as_deref(), Some("old-tok"));
+        assert!(!acc.update_credential(&id, "wrong-tok", "new-tok").unwrap());
+        assert!(acc.update_credential(&id, "old-tok", "new-tok").unwrap());
+        assert_eq!(acc.credential(&id).as_deref(), Some("new-tok"));
+        assert_eq!(acc.name(&id).as_deref(), Some("Alice"));
+        let (epoch, prev) = acc.forget(&id);
+        assert_eq!(prev, Some(Some("new-tok".into())));
+        assert!(!acc.update_credential(&id, "new-tok", "newer-tok").unwrap());
+        assert_eq!(acc.erase(&id, epoch, prev).as_deref(), Some("new-tok"));
+        assert_eq!(store::read(&target(&id)), None);
+    }
+
+    #[test]
+    fn read_loads_credential_and_name_together() {
+        let id = format!("acct-pair-{}", std::process::id());
+        store::write(&target(&id), "Bob", "tok-bob").unwrap();
+        let acc = Accounts::default();
+        acc.read(std::slice::from_ref(&id));
+        assert_eq!(acc.credential(&id).as_deref(), Some("tok-bob"));
+        assert_eq!(acc.name(&id).as_deref(), Some("Bob"));
+        store::delete(&target(&id));
     }
 }

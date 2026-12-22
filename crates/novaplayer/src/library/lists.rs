@@ -3,7 +3,6 @@ use crate::app::*;
 use crate::library::queue::Queue;
 use crate::library::store::Origin;
 use crate::library::{self, Song};
-use crate::sync::Locked;
 use novaui::*;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -46,9 +45,8 @@ impl Player {
             return Some(name);
         }
         let name = self.lists.store.entry(id)?.name.clone();
-        // Read on the store's thread after the writes asked before: a save of it still on its
-        // way lands first. The songs join when it lands (`appended`).
-        self.read_list(id, ListFor::Append { id, songs });
+        // Append atomically on the store's thread so consecutive adds cannot overwrite each other.
+        self.lists.store.append_songs(id, shared(songs));
         Some(name)
     }
 
@@ -64,7 +62,7 @@ impl Player {
     pub(crate) fn list_read(&mut self, ui: &mut Ui, list: Option<crate::library::store::List>, then: ListFor) {
         match then {
             ListFor::Restore(id) => self.restored(ui, list.map(|l| (id, l))),
-            ListFor::Show(id) => {
+            ListFor::Show { id, sync_told } => {
                 if self.lists.switching != Some(id) {
                     return;
                 }
@@ -76,27 +74,11 @@ impl Player {
                 };
                 let at = list.position;
                 self.show_list(ui, list, id, at, false);
-                self.sync_link(ui, false);
+                self.sync_link(ui, sync_told);
             }
-            ListFor::Append { id, songs } => self.appended(id, songs, list),
             ListFor::Refresh(r) => self.refreshed(ui, *r, list),
             ListFor::Reload(id) => self.reloaded(ui, id, list),
         }
-    }
-
-    /// `add_songs_to` for a list neither shown nor playing: `list` as the store read it.
-    fn appended(&mut self, id: u32, songs: Vec<Song>, list: Option<crate::library::store::List>) {
-        // Shown or playing by now: it takes the songs as such a list does.
-        if self.lists.shown_list.id == Some(id) || self.lists.playing_list.as_ref().is_some_and(|q| q.id == Some(id)) {
-            self.add_songs_to(songs, id);
-            return;
-        }
-        let Some(e) = self.lists.store.entry(id).cloned() else { return };
-        let list = list.unwrap_or_else(|| e.empty_list());
-        let mut q = Queue::default();
-        q.adopt(list, Some(id));
-        q.append(songs.into_iter().map(Arc::new).collect());
-        self.lists.store.save(id, q.to_list());
     }
 
     /// 添加到 / 移动到 (the row menu, a row carried onto a playlist): the shown list's song at
@@ -156,11 +138,13 @@ impl Player {
         self.toast(ui, ui.t("toast.removed-n", &[("n", &n.to_string())]));
     }
 
-    /// The shown list's songs at play positions `at` (ascending) go, the last first so the rest
-    /// stay where they are.
+    /// The shown list's songs at play positions `at` go in one pass.
     fn remove_positions(&mut self, at: &[usize]) {
-        for &p in at.iter().rev() {
-            self.lists.shown_list.remove(p);
+        let before = self.lists.shown_list.list.songs.len();
+        self.lists.shown_list.remove_many(at);
+        if self.lists.shown_list.list.songs.len() != before {
+            // Compaction remapped `list.songs` indices: cancel tasks holding old indices.
+            self.lists.moved();
         }
         self.schedule_save();
     }
@@ -243,10 +227,8 @@ impl Player {
                     Unread::Paths(paths) => paths,
                 };
                 let t0 = std::time::Instant::now();
-                let got = std::sync::Mutex::new(Vec::new());
                 let stop = || cancel.cancelled() || t0.elapsed() >= TAG_BATCH;
-                library::read_tags(need.clone(), &stop, &|i, t| got.locked().push((i, t)));
-                let tags = got.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let tags = library::read_tags(&need, &stop);
                 let read: std::collections::HashSet<usize> = tags.iter().map(|(i, _)| *i).collect();
                 let rest = need.into_iter().filter(|(i, _)| !read.contains(i)).collect();
                 Job::Tags { tags, rest, total }
@@ -264,8 +246,16 @@ impl Player {
         total: usize,
     ) {
         let list = self.lists.list_version;
+        let mut names_changed = false;
         for (i, t) in tags {
             if let Some(s) = self.lists.shown_list.list.song_mut(i) {
+                if s.span.is_none() {
+                    if let Some(ref nt) = t {
+                        if nt.title != s.tags.title || nt.artist != s.tags.artist || nt.album != s.tags.album {
+                            names_changed = true;
+                        }
+                    }
+                }
                 s.took_tags(t);
             }
         }
@@ -276,6 +266,9 @@ impl Player {
         }
         // The rows in view take the new words (an edit re-fills them).
         self.lists.shown_list.version += 1;
+        if names_changed {
+            self.lists.shown_list.content_version += 1;
+        }
         // A sorted list keeps its sort as the words come in.
         if let Some((k, d)) = self.lists.shown_list.sorted_by() {
             self.lists.shown_list.resort(k, d);
@@ -385,7 +378,15 @@ impl Player {
     /// `refresh_list` goes on with the old list (none: there was none).
     fn refreshed(&mut self, ui: &mut Ui, r: Refresh, old: Option<crate::library::store::List>) {
         let Refresh { name, origin, songs, after } = r;
-        let Some(id) = self.lists.store.find(&origin) else { return };
+        let Some(id) = self.lists.store.find(&origin) else {
+            if matches!(after, After::Imported { .. }) {
+                if let Some(b) = &mut self.lists.import {
+                    b.failed += 1;
+                }
+                self.import_landed(ui, None);
+            }
+            return;
+        };
         let mut list = Queue::new_empty(&name);
         list.origin = origin;
         list.sort = old.as_ref().and_then(|l| l.sort);
@@ -481,11 +482,13 @@ impl Player {
         };
         if let Some(id) = self.lists.store.find(&Origin::Link(url.clone())) {
             // Already a playlist: open it and bring it up to date instead of a second copy.
-            if self.lists.shown_list.id != Some(id) {
-                self.switch_list(ui, id);
-            }
             self.toast(ui, ui.t("toast.list-known", &[]));
-            self.sync_link(ui, true);
+            if self.lists.shown_list.id != Some(id) {
+                self.lists.switching = Some(id);
+                self.read_list(id, ListFor::Show { id, sync_told: true });
+            } else {
+                self.sync_link(ui, true);
+            }
             return;
         }
         if !self.lists.importing.insert(url.trim().to_owned()) {
@@ -532,10 +535,21 @@ impl Player {
         self.refresh_list(ui, Refresh { name, origin: Origin::Link(url), songs, after });
     }
 
-    /// Re-reads the list's source: new files join, missing ones leave (the playing one stays).
+    /// `rescan` only looks at active songs in `order`, keeps their `list.songs` indices sorted
+    /// for `Rescanned`, and uses a set so lookups are O(N+M).
     pub fn rescan(&mut self, ui: &mut Ui, path: PathBuf) {
-        let known: Vec<(PathBuf, Option<crate::playback::engine::Span>)> =
-            self.lists.shown_list.list.songs.iter().map(|s| (s.path.clone(), s.span)).collect();
+        let mut known: Vec<(usize, PathBuf, Option<crate::playback::engine::Span>)> = self
+            .lists
+            .shown_list
+            .list
+            .order
+            .iter()
+            .filter_map(|&i| self.lists.shown_list.list.songs.get(i).map(|s| (i, s.path.clone(), s.span)))
+            .collect();
+        known.sort_by_key(|(i, _, _)| *i);
+        known.dedup_by_key(|(i, _, _)| *i);
+        let known_set: std::collections::HashSet<(String, Option<Duration>)> =
+            known.iter().map(|(_, p, sp)| (p.to_string_lossy().to_lowercase(), sp.map(|s| s.start))).collect();
         // Incremental: a known song is read again only when its file changed after the list was
         // last saved; new files are read as any added song; the rest keep what is known.
         let saved = self.lists.shown_list.id.and_then(|id| self.lists.store.saved_at(id));
@@ -548,13 +562,20 @@ impl Player {
                 if std::fs::metadata(&path).is_err() {
                     return Job::Rescanned(None);
                 }
-                let (changed, gone) = library::changed_since(known.iter().map(|(p, _)| p.as_path()), saved);
-                for &i in &changed {
-                    crate::library::index::invalidate(&known[i].0);
+                let (changed_k, gone_k) = library::changed_since(known.iter().map(|(_, p, _)| p.as_path()), saved);
+                let changed: Vec<usize> = changed_k.into_iter().map(|k| known[k].0).collect();
+                let gone: Vec<usize> = gone_k.into_iter().map(|k| known[k].0).collect();
+                for (_, p, _) in known.iter().filter(|(i, _, _)| changed.binary_search(i).is_ok()) {
+                    crate::library::index::invalidate(p);
                 }
                 let (found, _) = library::songs_for(&path, &|| cancel.cancelled());
-                let fresh =
-                    found.into_iter().filter(|s| !known.iter().any(|(p, sp)| s.is(p, *sp))).map(Arc::new).collect();
+                let fresh = found
+                    .into_iter()
+                    .filter(|s| {
+                        !known_set.contains(&(s.path.to_string_lossy().to_lowercase(), s.span.map(|sp| sp.start)))
+                    })
+                    .map(Arc::new)
+                    .collect();
                 Job::Rescanned(Some(Rescan { changed, gone, fresh }))
             },
             Landed,
@@ -563,7 +584,6 @@ impl Player {
     }
 
     pub fn schedule_save(&mut self) {
-        self.lists.shown_list.unsaved = true;
         self.keeping.changed(crate::app::kept::Kept::Lists);
     }
 
@@ -584,7 +604,6 @@ impl Player {
                 // Restarting resumes the song that played (and shows its list).
                 self.lists.store.set_active(Some(id));
             }
-            p.unsaved = false;
         }
         if let Some(id) = self.lists.shown_list.id {
             stamp(&mut self.lists.shown_list, if detached { None } else { at });
@@ -593,7 +612,48 @@ impl Player {
                 self.lists.store.set_active(Some(id));
             }
         }
-        self.lists.shown_list.unsaved = false;
+    }
+
+    /// Saves the active and shown lists directly on the calling thread for emergency saves.
+    pub fn save_sync(&mut self) {
+        let at = (self.playback.opened && !self.playback.snap.opening).then(|| self.position());
+        fn stamp(q: &mut Queue, at: Option<Duration>) {
+            if let Some(a) = at {
+                q.list.position = a;
+            }
+            q.current_from_pos();
+            q.list.keep_mode(q.order_mode);
+        }
+        fn update_entry(store: &mut crate::library::store::Store, id: u32, l: &crate::library::store::List) {
+            if let Some(e) = store.entries.iter_mut().find(|e| e.id == id) {
+                e.count = l.order.len();
+                e.name = l.name.clone();
+                e.origin = l.origin.clone();
+            }
+        }
+        let detached = self.lists.playing_list.is_some();
+        let mut index_dirty = false;
+        if let Some(p) = self.lists.playing_list.as_mut() {
+            stamp(p, at);
+            if let Some(id) = p.id {
+                update_entry(&mut self.lists.store, id, &p.list);
+                self.lists.store.active = Some(id);
+                self.lists.store.write_list_sync(id, &p.list);
+                index_dirty = true;
+            }
+        }
+        if let Some(id) = self.lists.shown_list.id {
+            stamp(&mut self.lists.shown_list, if detached { None } else { at });
+            update_entry(&mut self.lists.store, id, &self.lists.shown_list.list);
+            if !detached {
+                self.lists.store.active = Some(id);
+            }
+            self.lists.store.write_list_sync(id, &self.lists.shown_list.list);
+            index_dirty = true;
+        }
+        if index_dirty {
+            self.lists.store.write_index_sync();
+        }
     }
 
     /// The shown list changed under its rows (another list, songs added or read again, a new
@@ -606,6 +666,7 @@ impl Player {
 
     /// 新建播放列表: shown empty; the song that plays goes on playing.
     pub fn show_new_list(&mut self, ui: &mut Ui, id: u32) {
+        self.lists.switching = None;
         self.show_list(ui, Queue::new_empty(&ui.t("list.new", &[])), id, Duration::ZERO, false);
     }
 
@@ -613,9 +674,11 @@ impl Player {
     /// the list it plays from, the page shows it again as it is.
     pub fn switch_list(&mut self, ui: &mut Ui, id: u32) {
         if self.lists.shown_list.id == Some(id) {
+            self.lists.switching = None;
             return;
         }
         if self.lists.playing_list.as_ref().is_some_and(|p| p.id == Some(id)) {
+            self.lists.switching = None;
             self.save_now();
             let Some(back) = self.lists.playing_list.take() else { return };
             let version = self.lists.shown_list.version.max(back.version);
@@ -627,11 +690,12 @@ impl Player {
             return;
         }
         if self.lists.store.entry(id).is_none() {
+            self.lists.switching = None;
             return;
         }
         // Shown once the store has read it (`list_read`); the last list asked for wins.
         self.lists.switching = Some(id);
-        self.read_list(id, ListFor::Show(id));
+        self.read_list(id, ListFor::Show { id, sync_told: false });
     }
 
     /// A list made from a link is read again from its service the first time it is opened in a
@@ -689,9 +753,17 @@ impl Player {
         }
         let old = self.lists.shown_list.list.songs.clone();
         let cur = self.lists.shown_list.current().map(|s| s.path.clone());
+        let mut old_by_path: std::collections::HashMap<&std::path::Path, usize> =
+            std::collections::HashMap::with_capacity(old.len());
+        for (i, s) in old.iter().enumerate() {
+            old_by_path.entry(s.path.as_path()).or_insert(i);
+        }
         let mut fresh: Vec<std::sync::Arc<Song>> = songs
             .into_iter()
-            .map(|s| old.iter().find(|o| o.path == s.path).cloned().unwrap_or_else(|| std::sync::Arc::new(s)))
+            .map(|s| match old_by_path.get(s.path.as_path()) {
+                Some(&i) => old[i].clone(),
+                None => std::sync::Arc::new(s),
+            })
             .collect();
         let same = fresh.len() == old.len() && fresh.iter().zip(old.iter()).all(|(a, b)| a.path == b.path);
         if same {
@@ -700,15 +772,23 @@ impl Player {
             }
             return;
         }
-        if let Some(c) = &cur {
-            if !fresh.iter().any(|s| &s.path == c) {
-                if let Some(s) = old.iter().find(|o| &o.path == c) {
-                    fresh.insert(0, s.clone());
-                }
+        let keep_cur = cur.as_ref().and_then(|c| {
+            if fresh.iter().any(|s| &s.path == c) {
+                None
+            } else {
+                old_by_path.get(c.as_path()).copied()
             }
+        });
+        if let Some(i) = keep_cur {
+            fresh.insert(0, old[i].clone());
         }
-        let added = fresh.iter().filter(|s| !old.iter().any(|o| o.path == s.path)).count();
-        let removed = old.iter().filter(|o| !fresh.iter().any(|s| s.path == o.path)).count();
+        let (added, removed) = {
+            let fresh_paths: std::collections::HashSet<&std::path::Path> =
+                fresh.iter().map(|s| s.path.as_path()).collect();
+            let added = fresh.iter().filter(|s| !old_by_path.contains_key(s.path.as_path())).count();
+            let removed = old.iter().filter(|o| !fresh_paths.contains(o.path.as_path())).count();
+            (added, removed)
+        };
         let mut list = self.lists.shown_list.list.clone();
         let current = cur.as_ref().and_then(|c| fresh.iter().position(|s| &s.path == c)).unwrap_or(0);
         list.songs = std::sync::Arc::new(fresh);
@@ -780,16 +860,12 @@ impl Player {
 
     /// The open list as read again (an outside edit): taken unless it changed here meanwhile.
     fn reloaded(&mut self, ui: &mut Ui, id: u32, list: Option<crate::library::store::List>) {
-        if self.lists.shown_list.id != Some(id)
-            || self.lists.shown_list.unsaved
-            || self.keeping.pending(crate::app::kept::Kept::Lists)
-        {
+        if self.lists.shown_list.id != Some(id) || self.keeping.pending(crate::app::kept::Kept::Lists) {
             return;
         }
         let Some(mut list) = list else { return };
         list.keep_current(self.lists.shown_list.current());
         self.lists.shown_list.adopt(list, Some(id));
-        self.lists.shown_list.unsaved = false;
         self.shown_list_moved();
         self.fill_tags(ui);
         self.toast(ui, ui.t("toast.list-reloaded", &[]));
@@ -801,9 +877,7 @@ pub enum ListFor {
     /// The list kept active, at the start.
     Restore(u32),
     /// A playlist switched to.
-    Show(u32),
-    /// Songs put at the end of a list neither shown nor playing (`add_songs_to`).
-    Append { id: u32, songs: Vec<Song> },
+    Show { id: u32, sync_told: bool },
     /// A list refreshed from its source (`refresh_list`).
     Refresh(Box<Refresh>),
     /// The open list edited outside this process.

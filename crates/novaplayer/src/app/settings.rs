@@ -7,6 +7,7 @@
 pub struct SettingsFile {
     path: Option<std::path::PathBuf>,
     lines: Vec<(String, String)>,
+    version: u64,
 }
 
 impl SettingsFile {
@@ -16,7 +17,7 @@ impl SettingsFile {
     }
 
     pub fn at(path: Option<std::path::PathBuf>) -> Self {
-        let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        let text = path.as_deref().and_then(|p| crate::files::read_kept(p, |t| Some(t.to_owned()))).unwrap_or_default();
         let lines = text
             .lines()
             .map(str::trim)
@@ -26,7 +27,12 @@ impl SettingsFile {
                 None => (l.to_owned(), String::new()),
             })
             .collect();
-        SettingsFile { path, lines }
+        SettingsFile { path, lines, version: 0 }
+    }
+
+    /// Monotonic revision bumped whenever `set()` changes a value.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -43,6 +49,7 @@ impl SettingsFile {
             Some((_, v)) => *v = value.to_owned(),
             None => self.lines.push((key.to_owned(), value.to_owned())),
         }
+        self.version += 1;
         true
     }
 

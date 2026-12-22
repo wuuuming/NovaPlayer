@@ -13,7 +13,7 @@ impl Client {
     /// The song's lyrics, word by word where the service has them (song/lyric/v1: `yrc`), and
     /// the translation / romanisation layers of the same stamps. The `lyrics` and `layers`
     /// fields of the plugin's `metadata` answer; empty when the song has none.
-    pub fn lyrics(&mut self, id: u64, token: Option<&str>) -> Vec<(String, Value)> {
+    pub fn lyrics(&self, id: u64, token: Option<&str>) -> Vec<(String, Value)> {
         let data = json::obj(vec![
             ("id", Value::Num(id as f64)),
             ("cp", Value::Bool(false)),

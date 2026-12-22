@@ -3,6 +3,7 @@
   "name": "@name",
   "api": 3,
   "exec": "qqmusic-plugin.exe",
+  "concurrent": true,
   "network": [
     "ssl.ptlogin2.qq.com",
     "ssl.ptlogin2.graph.qq.com",

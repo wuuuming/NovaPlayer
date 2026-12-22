@@ -51,27 +51,39 @@ impl Kept {
     }
 }
 
+/// State of one kept file slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum KeepSlot {
+    #[default]
+    Clean,
+    /// Changed since the last turn; write deadline not scheduled yet.
+    Pending,
+    /// Scheduled to write at this host time (seconds).
+    Due(f64),
+}
+
 /// Which kept files have changed, and when each is due.
 pub struct Keeping {
-    due: [Option<f64>; Kept::ALL.len()],
-    /// Changed since the last turn, its time not yet set.
-    changed: [bool; Kept::ALL.len()],
+    slots: [KeepSlot; Kept::ALL.len()],
     clock: Clock,
 }
 
 impl Keeping {
     pub fn new(clock: Clock) -> Self {
-        Keeping { due: [None; Kept::ALL.len()], changed: [false; Kept::ALL.len()], clock }
+        Keeping { slots: [KeepSlot::Clean; Kept::ALL.len()], clock }
     }
 
     /// `what` changed: it is written its time after the first change not yet written.
     pub fn changed(&mut self, what: Kept) {
-        self.changed[what as usize] = true;
+        let slot = &mut self.slots[what as usize];
+        if matches!(*slot, KeepSlot::Clean) {
+            *slot = KeepSlot::Pending;
+        }
     }
 
     /// Changed and not yet written.
     pub fn pending(&self, what: Kept) -> bool {
-        self.changed[what as usize] || self.due[what as usize].is_some()
+        !matches!(self.slots[what as usize], KeepSlot::Clean)
     }
 
     /// At the end of a turn: what is due at `now` (no longer pending); the clock is set for
@@ -80,17 +92,17 @@ impl Keeping {
         let mut out = Vec::new();
         let mut next = f64::INFINITY;
         for k in Kept::ALL {
-            let i = k as usize;
-            if std::mem::take(&mut self.changed[i]) && self.due[i].is_none() {
-                self.due[i] = Some(now + k.after());
+            let slot = &mut self.slots[k as usize];
+            if matches!(*slot, KeepSlot::Pending) {
+                *slot = KeepSlot::Due(now + k.after());
             }
-            match self.due[i] {
-                Some(t) if t <= now => {
-                    self.due[i] = None;
+            match *slot {
+                KeepSlot::Due(t) if t <= now => {
+                    *slot = KeepSlot::Clean;
                     out.push(k);
                 }
-                Some(t) => next = next.min(t),
-                None => {}
+                KeepSlot::Due(t) => next = next.min(t),
+                KeepSlot::Clean | KeepSlot::Pending => {}
             }
         }
         if next.is_finite() {
@@ -104,8 +116,10 @@ impl Keeping {
         Kept::ALL
             .into_iter()
             .filter(|&k| {
-                let i = k as usize;
-                std::mem::take(&mut self.changed[i]) | self.due[i].take().is_some()
+                let slot = &mut self.slots[k as usize];
+                let was_pending = !matches!(*slot, KeepSlot::Clean);
+                *slot = KeepSlot::Clean;
+                was_pending
             })
             .collect()
     }

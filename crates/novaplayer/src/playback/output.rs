@@ -76,6 +76,30 @@ pub struct Output {
     /// The route the outputs were sent to: the core's answer, set where the choice changes (a
     /// kept ASIO choice in a build without ASIO goes to WASAPI's default).
     pub route: AudioOutputRoute,
+    /// `player_core::output_fallback_version()` as last observed.
+    fallback_version: u64,
+    /// Monotonic revision bumped whenever `choice`, `systems`, `listed`, or `route` changes.
+    pub version: u64,
+}
+
+#[cfg(windows)]
+fn core_fallback_version() -> u64 {
+    crate::player_core::output_fallback_version()
+}
+
+#[cfg(not(windows))]
+fn core_fallback_version() -> u64 {
+    0
+}
+
+#[cfg(windows)]
+fn core_fallback_active() -> bool {
+    crate::player_core::output_fallback().is_some()
+}
+
+#[cfg(not(windows))]
+fn core_fallback_active() -> bool {
+    false
 }
 
 impl Output {
@@ -85,8 +109,7 @@ impl Output {
         let path = crate::data_dir().map(|d| d.join("output.txt"));
         let choice = path
             .as_deref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|t| OutputChoice::parse(&t))
+            .and_then(|p| crate::files::read_kept(p, |t| Some(OutputChoice::parse(t))))
             .unwrap_or_default();
         let mut note = None;
         let mut route = apply(&choice);
@@ -96,12 +119,48 @@ impl Output {
             route = apply(&c);
             note = Some(novaui::i18n::t("output.no-asio", &[("host", &system_name(AudioOutputHost::Wasapi))]));
         }
-        (Output { choice, path, systems: Vec::new(), listed: false, asked: None, route }, note)
+        let fallback_version = core_fallback_version();
+        (
+            Output {
+                choice,
+                path,
+                systems: Vec::new(),
+                listed: false,
+                asked: None,
+                route,
+                fallback_version,
+                version: 0,
+            },
+            note,
+        )
+    }
+
+    /// Synchronises `route` with automatic fallbacks reported by player-core (for example an
+    /// ASIO driver that fell back to WASAPI default). Returns `true` when `route` changed.
+    pub fn sync_fallback(&mut self) -> bool {
+        let version = core_fallback_version();
+        if version == self.fallback_version {
+            return false;
+        }
+        self.fallback_version = version;
+        let effective = if core_fallback_active() { AudioOutputRoute::WasapiDefault } else { self.choice.route() };
+        if effective != self.route {
+            self.route = effective;
+            self.version += 1;
+            return true;
+        }
+        false
     }
 
     /// The outputs go to an ASIO driver (the volume is the driver's then).
     pub fn asio(&self) -> bool {
-        matches!(self.route, AudioOutputRoute::Asio(_))
+        if !matches!(self.route, AudioOutputRoute::Asio(_)) {
+            return false;
+        }
+        if core_fallback_version() != self.fallback_version {
+            return !core_fallback_active();
+        }
+        true
     }
 
     pub fn has_asio(&self) -> bool {
@@ -121,7 +180,9 @@ impl Output {
             return false;
         }
         self.route = apply(&c);
+        self.fallback_version = core_fallback_version();
         self.choice = c;
+        self.version += 1;
         true
     }
 
@@ -169,7 +230,18 @@ impl Output {
     }
 
     pub fn set_dop(&mut self, on: bool) -> bool {
-        self.choose(|c| c.dop = on)
+        self.sync_fallback();
+        if self.choice.dop == on {
+            return false;
+        }
+        self.choice.dop = on;
+        crate::player_core::set_dop_output(on);
+        if !core_fallback_active() {
+            self.route = crate::player_core::set_output_route(self.choice.route());
+            self.fallback_version = core_fallback_version();
+        }
+        self.version += 1;
+        true
     }
 
     /// The device menu's rows: (device, route, checked). WASAPI: the system default first,

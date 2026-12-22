@@ -16,6 +16,33 @@ pub struct ConnectForm {
     pub values: Vec<String>,
 }
 
+/// RAII guard that raises `net_busy` while held and lowers it on drop.
+pub struct NetBusyGuard(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl NetBusyGuard {
+    pub fn acquire(counter: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        NetBusyGuard(counter)
+    }
+}
+
+impl Drop for NetBusyGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Thumbnail prefetch state for the shown list.
+#[derive(Default)]
+pub enum Prefetch {
+    #[default]
+    Idle,
+    /// Waiting for the network to be free before sending the next batch.
+    Waiting { version: u64, rest: crate::plugins::prefetch::Rest },
+    /// Running (or finished) for this list version.
+    Running { version: u64 },
+}
+
 impl Plugins {
     /// A sign-in or a sign-out: what was asked of the accounts as they were is dropped.
     pub fn accounts_moved(&mut self) {
@@ -45,11 +72,12 @@ impl Plugins {
         self.drop_connection(ui, id);
         self.accounts_moved();
         // Gone at once for the views; the store and the plugin are told off the UI thread.
-        let known = self.accounts.forget(id);
+        let (epoch, known) = self.accounts.forget(id);
+        let accounts = self.accounts.clone();
         let plugin = id.to_owned();
         let task = ui.spawn_waiting(
             move |_| {
-                if let Some(c) = crate::plugins::accounts::Accounts::erase(&plugin, known) {
+                if let Some(c) = accounts.erase(&plugin, epoch, known) {
                     crate::plugins::connect::end_now(&plugin, &c);
                 }
             },
@@ -92,10 +120,8 @@ pub struct Plugins {
     pub registry: crate::plugins::registry::Registry,
     /// The controls plugins add, mounted in their slots (controls.rs).
     pub plugin_controls: crate::plugins::controls::Mounts,
-    /// The list (its version) the thumbnail prefetch is for; its batches are the list's tasks.
-    pub prefetch: Option<u64>,
-    /// The prefetch's next batch, waiting for the network to be free.
-    pub prefetch_waiting: Option<crate::plugins::prefetch::Rest>,
+    /// Thumbnail prefetch state for the shown list; its batches are the list's tasks.
+    pub prefetch: Prefetch,
     /// Requests made for the accounts as they are (a signed-in account's lists): a sign-in or
     /// sign-out drops them (`accounts_moved`).
     pub account_tasks: crate::app::Tasks,

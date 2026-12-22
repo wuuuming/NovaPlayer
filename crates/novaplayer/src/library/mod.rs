@@ -8,8 +8,109 @@ mod reading;
 pub mod store;
 
 use crate::playback::engine::Span;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+const INTERN_PRUNE_AT: usize = 16_384;
+
+/// Shares repeated immutable strings (such as artist, album, genre, and date tags)
+/// in memory. Entries with no remaining external references are pruned automatically
+/// when the pool reaches its soft limit.
+pub fn intern_str(s: &str) -> Arc<str> {
+    static POOL: OnceLock<Mutex<HashSet<Arc<str>>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut set = pool.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = set.get(s) {
+        return Arc::clone(existing);
+    }
+    if set.len() >= INTERN_PRUNE_AT {
+        set.retain(|a| Arc::strong_count(a) > 1);
+    }
+    let arc: Arc<str> = Arc::from(s);
+    set.insert(Arc::clone(&arc));
+    arc
+}
+
+/// Compact tag representation using interned shared strings and millisecond duration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompactTags {
+    pub title: Option<Arc<str>>,
+    pub artist: Option<Arc<str>>,
+    pub album: Option<Arc<str>>,
+    pub album_artist: Option<Arc<str>>,
+    pub track: Option<Arc<str>>,
+    pub genre: Option<Arc<str>>,
+    pub date: Option<Arc<str>>,
+    pub duration_ms: Option<u32>,
+}
+
+impl From<&Tags> for CompactTags {
+    fn from(t: &Tags) -> Self {
+        let intern_opt = |s: &Option<String>| s.as_deref().map(intern_str);
+        CompactTags {
+            title: intern_opt(&t.title),
+            artist: intern_opt(&t.artist),
+            album: intern_opt(&t.album),
+            album_artist: intern_opt(&t.album_artist),
+            track: intern_opt(&t.track),
+            genre: intern_opt(&t.genre),
+            date: intern_opt(&t.date),
+            duration_ms: t.duration.and_then(|d| u32::try_from(d.as_millis()).ok()),
+        }
+    }
+}
+
+impl From<&CompactTags> for Tags {
+    fn from(t: &CompactTags) -> Self {
+        let to_opt = |s: &Option<Arc<str>>| s.as_deref().map(str::to_owned);
+        Tags {
+            title: to_opt(&t.title),
+            artist: to_opt(&t.artist),
+            album: to_opt(&t.album),
+            album_artist: to_opt(&t.album_artist),
+            track: to_opt(&t.track),
+            genre: to_opt(&t.genre),
+            date: to_opt(&t.date),
+            duration: t.duration_ms.map(|ms| Duration::from_millis(u64::from(ms))),
+        }
+    }
+}
+
+/// Compact song representation with boxed optional CUE span and interned metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactSong {
+    pub path: PathBuf,
+    pub span: Option<Box<Span>>,
+    pub name: Arc<str>,
+    pub tags: CompactTags,
+    pub probed: bool,
+}
+
+impl From<&Song> for CompactSong {
+    fn from(s: &Song) -> Self {
+        CompactSong {
+            path: s.path.clone(),
+            span: s.span.map(Box::new),
+            name: intern_str(&s.name),
+            tags: CompactTags::from(&s.tags),
+            probed: s.probed,
+        }
+    }
+}
+
+impl From<&CompactSong> for Song {
+    fn from(s: &CompactSong) -> Self {
+        Song {
+            path: s.path.clone(),
+            span: s.span.as_deref().copied(),
+            name: s.name.to_string(),
+            tags: Tags::from(&s.tags),
+            probed: s.probed,
+        }
+    }
+}
 
 pub const SOUND_EXT: [&str; 11] = ["mp3", "flac", "m4a", "aac", "ogg", "opus", "wav", "ape", "wv", "tta", "tak"];
 
@@ -901,29 +1002,38 @@ pub fn scan(root: &Path, cancel: &dyn Fn() -> bool) -> Vec<Song> {
     out
 }
 
-/// Reads the tags of `songs` (index, path) on a few threads at once, giving each result to
-/// `got` as it comes; stops early when `cancel` says so. A file read once is not read again: the
-/// tags are kept on the list's songs (and saved with it).
-pub fn read_tags(
-    songs: Vec<(usize, PathBuf)>,
-    cancel: &(dyn Fn() -> bool + Sync),
-    got: &(dyn Fn(usize, Option<Tags>) + Sync),
-) {
+/// Reads the tags of `songs` (index, path) on a few threads at once, returning the results
+/// collected; stops early when `cancel` says so. A file read once is not read again: the tags
+/// are kept on the list's songs (and saved with it).
+pub fn read_tags(songs: &[(usize, PathBuf)], cancel: &(dyn Fn() -> bool + Sync)) -> Vec<(usize, Option<Tags>)> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut out = Vec::new();
     std::thread::scope(|sc| {
-        for _ in 0..threads {
-            sc.spawn(|| loop {
-                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some((i, p)) = songs.get(k) else { break };
-                if cancel() {
-                    break;
-                }
-                let t = crate::playback::engine::probe_tags(p).as_ref().map(Tags::from);
-                got(*i, t);
-            });
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((i, p)) = songs.get(k) else { break };
+                        if cancel() {
+                            break;
+                        }
+                        let t = crate::playback::engine::probe_tags(p).as_ref().map(Tags::from);
+                        local.push((*i, t));
+                    }
+                    local
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Ok(part) = h.join() {
+                out.extend(part);
+            }
         }
     });
+    out
 }
 
 /// One look at each of a list's files (by index), off the UI thread (on a network drive every
@@ -1189,6 +1299,30 @@ mod tests {
 
     /// One order for a song's length (it was tags first here, span first on the info page): a
     /// span is the song's own.
+    #[test]
+    fn intern_str_and_compact_song_shrink_inline_layout() {
+        let a = intern_str("shared-artist-name");
+        let b = intern_str("shared-artist-name");
+        assert!(Arc::ptr_eq(&a, &b));
+
+        let mut song = Song::new(PathBuf::from("album/01.flac"));
+        song.span = Some(Span { start: Duration::from_secs(10), end: Some(Duration::from_secs(90)) });
+        song.tags = Tags {
+            title: Some("Track One".into()),
+            artist: Some("shared-artist-name".into()),
+            album: Some("Shared Album".into()),
+            duration: Some(Duration::from_millis(80_000)),
+            ..Default::default()
+        };
+        song.probed = true;
+
+        let compact = CompactSong::from(&song);
+        assert!(Arc::ptr_eq(compact.tags.artist.as_ref().unwrap(), &a));
+        assert_eq!(Song::from(&compact), song);
+        assert!(std::mem::size_of::<CompactTags>() < std::mem::size_of::<Tags>());
+        assert!(std::mem::size_of::<CompactSong>() < std::mem::size_of::<Song>());
+    }
+
     #[test]
     fn a_cue_track_lasts_its_span() {
         let mut song = Song::new(PathBuf::from("cd.flac"));

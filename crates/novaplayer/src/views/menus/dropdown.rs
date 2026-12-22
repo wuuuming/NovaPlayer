@@ -4,9 +4,19 @@
 //! (`settings_page::SETTINGS`), or an effect's parameter with a few values (`open_param`).
 use crate::app::{Models, Player, Views};
 use crate::views::menus::*;
-use crate::views::settings_page::{setting, Setting, SETTINGS};
+use crate::views::settings_page::{setting, Setting};
 use novaui::dsl::Doc;
 use novaui::*;
+
+/// Editable `ComboBox` settings declared in `player.nui`.
+pub(crate) const COMBO_KEYS: [&str; 3] = ["font", "desktop-lyrics-size", "desktop-lyrics-sung"];
+
+#[derive(Clone, Copy)]
+pub(crate) struct ComboBoxIds {
+    pub value: Id,
+    pub lum: Id,
+    pub tint: Id,
+}
 
 /// One choice of a dropdown: what it is called, what `settings.txt` keeps, and every name typing
 /// finds it by (`app::query::Query`).
@@ -133,16 +143,26 @@ pub fn left_box(v: &mut Views, ui: &mut Ui, m: &Models, key: &str) {
 
 /// While a dropdown's box takes typing, it stands without its plate (as the search box does).
 pub fn present_boxes(v: &mut Views, ui: &mut Ui) {
-    for s in SETTINGS {
-        let key = s.key;
-        let Some(e) = v.doc.get(&format!("{key}-drop.value")).filter(|e| ui.text_edit(*e).is_some()) else { continue };
-        let plate = ui.focus() != Some(e);
+    let combos = match v.menus.combo_ids {
+        Some(c) if ui.tree.alive(c[0].value) => c,
+        _ => {
+            let doc = &*v.doc;
+            let resolved = COMBO_KEYS.map(|key| ComboBoxIds {
+                value: doc.id(&format!("{key}-drop.value")),
+                lum: doc.id(&format!("{key}-drop.lum")),
+                tint: doc.id(&format!("{key}-drop.tint")),
+            });
+            v.menus.combo_ids = Some(resolved);
+            resolved
+        }
+    };
+    for c in combos {
+        let plate = ui.focus() != Some(c.value);
         if !plate {
             // Typing in it looks names up here, on the UI thread.
             crate::app::query::warm();
         }
-        for n in ["lum", "tint"] {
-            let id = v.doc.id(&format!("{key}-drop.{n}"));
+        for id in [c.lum, c.tint] {
             if ui.tree.el(id).visual().visible != plate {
                 ui.tree.set_visible(id, plate);
             }

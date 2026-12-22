@@ -9,6 +9,7 @@ use crate::crypto::hash33;
 use kit::json::{self, Value};
 use kit::util;
 
+#[derive(Clone)]
 pub struct QrSession {
     qrsig: String,
 }

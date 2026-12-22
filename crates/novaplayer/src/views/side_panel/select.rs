@@ -30,28 +30,40 @@ fn song_at(q: &Queue, positions: &[usize], place: usize) -> Option<usize> {
 }
 
 impl SidePanel {
+    fn selection_mut(&mut self) -> Option<&mut Selection> {
+        match &mut self.queue.interact {
+            QueueInteract::Select(s) => Some(s),
+            _ => None,
+        }
+    }
+
     /// Multi-select is on (the toggle beside the search, Shift+Ctrl+A).
     pub fn selecting(&self) -> bool {
-        self.select.is_some()
+        matches!(self.queue.interact, QueueInteract::Select(_))
     }
 
     /// Turns multi-select on (nothing chosen: every row dims) or off (the choice goes).
     pub fn set_selecting(&mut self, on: bool) {
-        if on != self.selecting() {
-            self.select = on.then(Selection::default);
-            self.relayout = true;
+        if on && !self.selecting() {
+            self.drag = None;
+            self.queue.interact = QueueInteract::Select(Selection::default());
+        } else if !on && self.selecting() {
+            self.queue.interact = QueueInteract::Idle;
         }
     }
 
     pub fn selection(&self) -> Option<&Selection> {
-        self.select.as_ref()
+        match &self.queue.interact {
+            QueueInteract::Select(s) => Some(s),
+            _ => None,
+        }
     }
 
     /// A press on row `place`: it is chosen or let go; with Shift, every row from the last row
     /// pressed alone to it is chosen.
     pub fn select_press(&mut self, q: &Queue, place: usize, shift: bool) {
-        let positions = self.positions.clone();
-        let Some(s) = self.select.as_mut() else { return };
+        let positions = self.queue.positions.clone();
+        let Some(s) = self.selection_mut() else { return };
         let Some(song) = song_at(q, &positions, place) else { return };
         let from = shift
             .then_some(s.anchor)
@@ -70,12 +82,11 @@ impl SidePanel {
                 s.anchor = Some(song);
             }
         }
-        self.relayout = true;
     }
 
     /// The button went down on row `place` (`select_release` ends it).
     pub fn select_down(&mut self, place: usize, shift: bool) {
-        if let Some(s) = self.select.as_mut() {
+        if let Some(s) = self.selection_mut() {
             s.pressed = Some((place, shift));
         }
     }
@@ -83,7 +94,7 @@ impl SidePanel {
     /// The button came up: a press that did not sweep chooses its row (`select_press`). True
     /// when it was this list's press or sweep.
     pub fn select_release(&mut self, q: &Queue) -> bool {
-        let pressed = self.select.as_mut().and_then(|s| s.pressed.take());
+        let pressed = self.selection_mut().and_then(|s| s.pressed.take());
         if self.sweep_end() {
             return true;
         }
@@ -98,22 +109,21 @@ impl SidePanel {
 
     /// Every row shown chosen (Ctrl+A); when they all are, none.
     pub fn select_all(&mut self, q: &Queue) {
-        let positions = self.positions.clone();
-        let Some(s) = self.select.as_mut() else { return };
+        let positions = self.queue.positions.clone();
+        let Some(s) = self.selection_mut() else { return };
         let shown: BTreeSet<usize> = (0..positions.len()).filter_map(|k| song_at(q, &positions, k)).collect();
         if shown.is_subset(&s.songs) {
             s.songs.retain(|x| !shown.contains(x));
         } else {
             s.songs.extend(shown);
         }
-        self.relayout = true;
     }
 
     /// A press on row `place` became a drag: it sweeps, choosing (or letting go of, when that
     /// row was chosen) every row it crosses.
     pub fn sweep_start(&mut self, q: &Queue, place: usize) {
-        let positions = self.positions.clone();
-        let Some(s) = self.select.as_mut() else { return };
+        let positions = self.queue.positions.clone();
+        let Some(s) = self.selection_mut() else { return };
         let Some(song) = song_at(q, &positions, place) else { return };
         s.sweep = Some((place, !s.songs.contains(&song), s.songs.clone()));
         s.pressed = None;
@@ -125,11 +135,12 @@ impl SidePanel {
     /// caller): the rows from where it began to here take its choice; those it went back over,
     /// what they were.
     pub fn sweep_to(&mut self, q: &Queue, place: usize) {
-        let positions = self.positions.clone();
-        let Some(s) = self.select.as_mut() else { return };
-        let Some((from, on, before)) = s.sweep.clone() else { return };
+        let positions = self.queue.positions.clone();
+        let Some(s) = self.selection_mut() else { return };
+        let Some((from, on, before)) = s.sweep.as_ref() else { return };
+        let (from, on) = (*from, *on);
         let place = place.min(positions.len().saturating_sub(1));
-        s.songs = before;
+        s.songs.clone_from(before);
         for k in from.min(place)..=from.max(place) {
             if let Some(song) = song_at(q, &positions, k) {
                 if on {
@@ -139,37 +150,35 @@ impl SidePanel {
                 }
             }
         }
-        self.relayout = true;
     }
 
     /// The sweep ended (released or called off: what it chose stands); a press called off
     /// chooses nothing.
     pub fn sweep_end(&mut self) -> bool {
-        let Some(s) = self.select.as_mut() else { return false };
+        let Some(s) = self.selection_mut() else { return false };
         s.pressed = None;
         s.sweep.take().is_some()
     }
 
     pub fn sweeping(&self) -> bool {
-        self.select.as_ref().is_some_and(|s| s.sweep.is_some())
+        self.selection().is_some_and(|s| s.sweep.is_some())
     }
 
     /// The row under dips `y` from the list's top (the scroll added here).
     pub fn place_at(&self, y: f32) -> usize {
-        ((y + self.scroll) / self.row_h()).floor().max(0.0) as usize
+        ((y + self.scroll_pos()) / self.row_h()).floor().max(0.0) as usize
     }
 
     /// The chosen songs' play positions, in play order.
     pub fn selected_positions(&self, q: &Queue) -> Vec<usize> {
-        let Some(s) = &self.select else { return Vec::new() };
+        let Some(s) = self.selection() else { return Vec::new() };
         (0..q.list.order.len()).filter(|&pos| s.songs.contains(&q.list.order[pos])).collect()
     }
 
     /// The choice is let go (its songs moved or went), multi-select stays on.
     pub fn select_none(&mut self) {
-        if let Some(s) = self.select.as_mut() {
+        if let Some(s) = self.selection_mut() {
             *s = Selection::default();
-            self.relayout = true;
         }
     }
 }
@@ -188,7 +197,7 @@ mod tests {
         list.order = (0..n).collect();
         let mut q = Queue::default();
         q.adopt(list, None);
-        p.positions = std::rc::Rc::new((0..n).collect());
+        p.queue.positions = std::rc::Rc::new((0..n).collect());
         p.set_selecting(true);
         (p, q)
     }
@@ -261,8 +270,28 @@ mod tests {
         p.select_press(&q, 4, false);
         q.list.order.reverse();
         assert_eq!(chosen(&p, &q), [1, 4], "song 4 is now at 1, song 1 at 4");
-        p.positions = std::rc::Rc::new(vec![1, 3]);
+        p.queue.positions = std::rc::Rc::new(vec![1, 3]);
         p.select_all(&q);
         assert_eq!(chosen(&p, &q), [1, 3, 4], "Ctrl+A chooses the rows shown");
+    }
+
+    /// Autoscroll, drag, and multi-select are mutually exclusive inside `QueueInteract`.
+    #[test]
+    fn queue_interact_modes_are_mutually_exclusive() {
+        let (mut p, _) = panel(4);
+        let mut ui = novaui::Ui::new(400, 400, 1.0);
+        let doc = novaui::dsl::Doc::new(novaui::dsl::Sheet::default());
+        assert!(p.selecting());
+        p.drag_start(1, 4.0);
+        assert!(!p.selecting());
+        assert!(p.drag.is_some());
+        p.autoscroll_start(&mut ui, &doc, 100);
+        assert!(p.autoscrolling());
+        assert!(p.drag.is_none());
+        p.set_selecting(true);
+        assert!(p.selecting());
+        assert!(!p.autoscrolling());
+        p.end_drag();
+        assert!(p.selecting(), "end_drag does not clear multi-select");
     }
 }

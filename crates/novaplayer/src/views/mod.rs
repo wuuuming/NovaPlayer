@@ -21,10 +21,28 @@ pub(crate) fn rail_wake(clock: &novaui::Clock, ui: &novaui::Ui, wake: Option<f64
     }
 }
 
-/// A curve the sheet names by prefix: `<prefix>x1`, `<prefix>y1`, `<prefix>x2`, `<prefix>y2`.
-pub(crate) fn sheet_ease(doc: &novaui::dsl::Doc, prefix: &str) -> novaui::Ease {
-    let n = |c: &str| doc.num(&format!("{prefix}{c}"));
-    novaui::Ease::Bezier(n("x1"), n("y1"), n("x2"), n("y2"))
+/// A curve the sheet names by its four coordinate keys (no `format!`).
+pub(crate) fn sheet_ease4(doc: &novaui::dsl::Doc, x1: &str, y1: &str, x2: &str, y2: &str) -> novaui::Ease {
+    novaui::Ease::Bezier(doc.num(x1), doc.num(y1), doc.num(x2), doc.num(y2))
+}
+
+/// Caches constant sheet-derived values in release builds; debug builds recompute so live `.nui`
+/// edits apply immediately.
+pub(crate) fn cached_skin<T: Copy>(slot: &mut Option<T>, make: impl FnOnce() -> T) -> T {
+    #[cfg(debug_assertions)]
+    {
+        let _ = slot;
+        make()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        if let Some(v) = *slot {
+            return v;
+        }
+        let v = make();
+        *slot = Some(v);
+        v
+    }
 }
 
 /// Bindings written reach their expressions: a frame on the doc's clock when one moved.
@@ -45,6 +63,13 @@ pub(crate) fn rail_skin(doc: &novaui::dsl::Doc) -> novaui::widgets::scroll::Skin
         enter_delay: doc.num("rail_enter") as f64,
         leave_delay: doc.num("rail_leave") as f64,
         duration: doc.num("rail_motion") as f64,
-        ease: sheet_ease(doc, "rail_ease_"),
+        ease: sheet_ease4(doc, "rail_ease_x1", "rail_ease_y1", "rail_ease_x2", "rail_ease_y2"),
     }
+}
+
+pub(crate) fn rail_skin_cached(
+    slot: &mut Option<novaui::widgets::scroll::Skin>,
+    doc: &novaui::dsl::Doc,
+) -> novaui::widgets::scroll::Skin {
+    cached_skin(slot, || rail_skin(doc))
 }

@@ -1,15 +1,31 @@
 //! Blocking HTTPS for the service APIs: per-call headers and cookies, redirect control, and
-//! Set-Cookie capture (the login flows live on cookies). One instance per plugin process.
+//! Set-Cookie capture (the login flows live on cookies). Safe to share across concurrent worker
+//! threads: per-call budgets live in thread-local storage and optional pacing uses a mutex.
 
 use crate::json::{self, Value};
 use std::cell::Cell;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+thread_local! {
+    /// Per-request deadline on the executing worker thread.
+    static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+struct DeadlineGuard(Option<Instant>);
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        DEADLINE.with(|d| d.set(self.0));
+    }
+}
 
 pub struct Http {
     follow: ureq::Agent,
     nofollow: ureq::Agent,
     timeout: Duration,
-    deadline: Cell<Option<Instant>>,
+    min_interval: Option<Duration>,
+    last_request: Mutex<Option<Instant>>,
 }
 
 /// One response: status, body, the Set-Cookie pairs it carried, and its headers.
@@ -27,7 +43,7 @@ impl Response {
     pub fn json(&self) -> Result<Value, String> {
         json::parse(&self.text()?)
     }
-    /// The value of the first `Set-Cookie: name=…`.
+    /// The value of the first `Set-Cookie: name=...`.
     pub fn cookie(&self, name: &str) -> Option<String> {
         self.cookies.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
     }
@@ -50,22 +66,59 @@ impl Http {
                 .build();
             ureq::Agent::new_with_config(config)
         };
-        Http { follow: agent(5), nofollow: agent(0), timeout, deadline: Cell::new(None) }
+        Http { follow: agent(5), nofollow: agent(0), timeout, min_interval: None, last_request: Mutex::new(None) }
     }
 
-    /// One end-to-end budget, including authentication, pagination and fallbacks.
+    /// Configures a thread-safe minimum interval between outbound HTTP requests.
+    pub fn with_min_interval(mut self, interval: Duration) -> Self {
+        self.min_interval = (!interval.is_zero()).then_some(interval);
+        self
+    }
+
+    /// Sets the end-to-end budget for subsequent HTTP calls on the current thread.
     /// Leave time for JSON serialization and pipe writes before the host kills the process.
     pub fn begin_call(&self, call: &str) {
-        self.deadline.set(Some(Instant::now() + novaplayer_plugin_protocol::budget(call)));
+        let deadline = Instant::now() + novaplayer_plugin_protocol::budget(call);
+        DEADLINE.with(|d| d.set(Some(deadline)));
+    }
+
+    /// Runs `f` with an isolated per-thread budget for `call`, restoring any prior deadline.
+    pub fn with_call_budget<R>(&self, call: &str, f: impl FnOnce() -> R) -> R {
+        let next = Instant::now() + novaplayer_plugin_protocol::budget(call);
+        let prev = DEADLINE.with(|d| d.replace(Some(next)));
+        let _guard = DeadlineGuard(prev);
+        f()
     }
 
     pub fn remaining(&self) -> Result<Duration, String> {
         let remaining =
-            self.deadline.get().map(|d| d.saturating_duration_since(Instant::now())).unwrap_or(self.timeout);
+            DEADLINE.with(Cell::get).map(|d| d.saturating_duration_since(Instant::now())).unwrap_or(self.timeout);
         if remaining.is_zero() {
             return Err("request budget exhausted".into());
         }
         Ok(remaining.min(self.timeout))
+    }
+
+    fn pace(&self) -> Result<(), String> {
+        let Some(interval) = self.min_interval else { return Ok(()) };
+        let wait = {
+            let mut last = self.last_request.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let scheduled = match *last {
+                Some(prev) => (prev + interval).max(now),
+                None => now,
+            };
+            let wait = scheduled.saturating_duration_since(now);
+            if wait > self.remaining()? {
+                return Err("request budget exhausted".into());
+            }
+            *last = Some(scheduled);
+            wait
+        };
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
+        Ok(())
     }
 
     /// GET `url`; `redirects`: follow them (default) or return the 3xx itself (login flows
@@ -77,6 +130,7 @@ impl Http {
         cookies: &[(&str, &str)],
         redirects: bool,
     ) -> Result<Response, String> {
+        self.pace()?;
         let agent = if redirects { &self.follow } else { &self.nofollow };
         let mut req = agent.get(url).config().timeout_global(Some(self.remaining()?)).build();
         for &(k, v) in headers {
@@ -120,6 +174,7 @@ impl Http {
         cookies: &[(&str, &str)],
         redirects: bool,
     ) -> Result<Response, String> {
+        self.pace()?;
         let agent = if redirects { &self.follow } else { &self.nofollow };
         let mut req =
             agent.post(url).config().timeout_global(Some(self.remaining()?)).build().content_type(content_type);
@@ -146,7 +201,7 @@ fn finish(res: ureq::http::Response<ureq::Body>) -> Result<Response, String> {
     let mut cookies = Vec::new();
     for v in headers.get_all("set-cookie") {
         let Ok(v) = v.to_str() else { continue };
-        // "name=value; Path=/; …" — the pair before the first ';'.
+        // "name=value; Path=/; ..." — the pair before the first ';'.
         let pair = v.split(';').next().unwrap_or("");
         if let Some((n, val)) = pair.split_once('=') {
             cookies.push((n.trim().to_string(), val.trim().to_string()));
@@ -161,4 +216,36 @@ fn finish(res: ureq::http::Response<ureq::Body>) -> Result<Response, String> {
     let mut body = res.into_body();
     let bytes = body.with_config().limit(16 * 1024 * 1024).read_to_vec().map_err(|e| format!("network: {e}"))?;
     Ok(Response { status, body: bytes, cookies, headers: hs })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn http_is_send_and_sync_with_isolated_deadlines_and_pacing() {
+        fn assert_sync<T: Send + Sync>() {}
+        assert_sync::<Http>();
+
+        let http = Arc::new(Http::new(Duration::from_secs(10)).with_min_interval(Duration::from_millis(25)));
+        let h1 = http.clone();
+        let t1 = std::thread::spawn(move || h1.with_call_budget("playlist", || h1.remaining().unwrap()));
+        let h2 = http.clone();
+        let t2 = std::thread::spawn(move || {
+            h2.with_call_budget("read", || {
+                DEADLINE.with(|d| d.set(Some(Instant::now() + Duration::from_secs(2))));
+                h2.remaining().unwrap()
+            })
+        });
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        assert!(r1 > Duration::from_secs(5), "playlist thread kept its own budget: {r1:?}");
+        assert!(r2 <= Duration::from_secs(2), "read thread kept its own budget: {r2:?}");
+
+        let start = Instant::now();
+        http.pace().unwrap();
+        http.pace().unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(20), "pacing enforced");
+    }
 }

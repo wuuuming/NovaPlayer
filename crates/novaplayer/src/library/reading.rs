@@ -47,15 +47,15 @@ fn romanised(line: &str, main: Script) -> (usize, usize) {
         }
         all += 1;
         let read = match main {
-            Script::Kana => segments(&w, &romaji()),
+            Script::Kana => segments(&w, &ROMAJI),
             Script::Han => {
                 // Tone numbers (pinyin's, Jyutping's): a stamped syllable reads as one.
                 let bare = w.trim_end_matches(|c: char| c.is_ascii_digit());
                 (bare.len() < w.len() && !bare.is_empty() && bare.chars().all(|c| c.is_ascii_lowercase()))
-                    || segments(&w, &pinyin())
-                    || segments(&w, &jyutping())
+                    || segments(&w, &PINYIN)
+                    || segments(&w, &JYUTPING)
             }
-            Script::Hangul => segments(&w, &korean()),
+            Script::Hangul => segments(&w, &KOREAN),
             _ => false,
         };
         ok += usize::from(read);
@@ -80,9 +80,17 @@ fn fold(word: &str) -> String {
         .collect()
 }
 
-/// `word` splits wholly into `syllables` (a doubled consonant, as romaji's small tsu, counts:
-/// `kitte`, `matcha`).
-fn segments(word: &str, syllables: &[String]) -> bool {
+/// Static syllable grammar (`onsets × nuclei × codas` plus `extras`) with zero heap allocation.
+struct SyllableTable {
+    onsets: &'static [&'static str],
+    nuclei: &'static [&'static str],
+    codas: &'static [&'static str],
+    extras: &'static [&'static str],
+}
+
+/// `word` splits wholly into `table`'s syllables (a doubled consonant, as romaji's small tsu,
+/// counts: `kitte`, `matcha`).
+fn segments(word: &str, table: &SyllableTable) -> bool {
     let b = word.as_bytes();
     if !word.is_ascii() || b.is_empty() {
         return false;
@@ -93,9 +101,21 @@ fn segments(word: &str, syllables: &[String]) -> bool {
         if !reach[i] {
             continue;
         }
-        for s in syllables {
-            if b[i..].starts_with(s.as_bytes()) {
-                reach[i + s.len()] = true;
+        let rest = &b[i..];
+        for &o in table.onsets {
+            let Some(after_o) = rest.strip_prefix(o.as_bytes()) else { continue };
+            for &n in table.nuclei {
+                let Some(after_n) = after_o.strip_prefix(n.as_bytes()) else { continue };
+                for &c in table.codas {
+                    if after_n.starts_with(c.as_bytes()) {
+                        reach[i + o.len() + n.len() + c.len()] = true;
+                    }
+                }
+            }
+        }
+        for &e in table.extras {
+            if rest.starts_with(e.as_bytes()) {
+                reach[i + e.len()] = true;
             }
         }
         // A doubled consonant: kk, tt, ss, pp, tch.
@@ -107,68 +127,55 @@ fn segments(word: &str, syllables: &[String]) -> bool {
     reach[b.len()]
 }
 
-fn product(onsets: &[&str], nuclei: &[&str], codas: &[&str]) -> Vec<String> {
-    let mut out = Vec::new();
-    for o in onsets {
-        for n in nuclei {
-            for c in codas {
-                out.push(format!("{o}{n}{c}"));
-            }
-        }
-    }
-    out
-}
-
 /// Hepburn (and Kunrei) romaji: the kana's syllables, the moraic n.
-fn romaji() -> Vec<String> {
-    let onsets = [
+const ROMAJI: SyllableTable = SyllableTable {
+    onsets: &[
         "", "k", "g", "s", "z", "t", "d", "n", "h", "b", "p", "m", "y", "r", "w", "f", "j", "v", "ky", "gy", "ny",
         "hy", "by", "py", "my", "ry", "sh", "ch", "ts", "jy", "zy", "dy", "ty", "sy", "kw", "gw",
-    ];
-    let mut s = product(&onsets, &["a", "i", "u", "e", "o"], &[""]);
-    s.extend(["n", "m"].map(String::from));
-    s
-}
+    ],
+    nuclei: &["a", "i", "u", "e", "o"],
+    codas: &[""],
+    extras: &["n", "m"],
+};
 
 /// Hanyu pinyin's syllables (initials × finals, loosely: no table of the pairs that occur).
-fn pinyin() -> Vec<String> {
-    let initials = [
+const PINYIN: SyllableTable = SyllableTable {
+    onsets: &[
         "", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "h", "j", "q", "x", "zh", "ch", "sh", "r", "z", "c", "s",
         "y", "w",
-    ];
-    let finals = [
+    ],
+    nuclei: &[
         "a", "o", "e", "i", "u", "v", "ai", "ei", "ao", "ou", "an", "en", "ang", "eng", "ong", "er", "ia", "ie", "iao",
         "iu", "ian", "in", "iang", "ing", "iong", "ua", "uo", "uai", "ui", "uan", "un", "uang", "ueng", "ve", "van",
         "vn", "ue",
-    ];
-    product(&initials, &finals, &[""])
-}
+    ],
+    codas: &[""],
+    extras: &[],
+};
 
 /// Jyutping's syllables (Cantonese), without their tone numbers.
-fn jyutping() -> Vec<String> {
-    let initials =
-        ["", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "ng", "h", "gw", "kw", "w", "z", "c", "s", "j"];
-    let finals = [
+const JYUTPING: SyllableTable = SyllableTable {
+    onsets: &["", "b", "p", "m", "f", "d", "t", "n", "l", "g", "k", "ng", "h", "gw", "kw", "w", "z", "c", "s", "j"],
+    nuclei: &[
         "aa", "aai", "aau", "aam", "aan", "aang", "aap", "aat", "aak", "a", "ai", "au", "am", "an", "ang", "ap", "at",
         "ak", "e", "ei", "eu", "em", "eng", "ep", "ek", "i", "iu", "im", "in", "ing", "ip", "it", "ik", "o", "oi",
         "ou", "on", "ong", "ot", "ok", "oe", "oeng", "oek", "eoi", "eon", "eot", "u", "ui", "un", "ung", "ut", "uk",
         "yu", "yun", "yut",
-    ];
-    let mut s = product(&initials, &finals, &[""]);
-    s.extend(["m", "ng"].map(String::from));
-    s
-}
+    ],
+    codas: &[""],
+    extras: &["m", "ng"],
+};
 
 /// The Revised Romanization of Korean (with its common spellings of the finals).
-fn korean() -> Vec<String> {
-    let initials =
-        ["", "g", "kk", "n", "d", "tt", "r", "l", "m", "b", "pp", "s", "ss", "j", "jj", "ch", "k", "t", "p", "h"];
-    let vowels = [
+const KOREAN: SyllableTable = SyllableTable {
+    onsets: &["", "g", "kk", "n", "d", "tt", "r", "l", "m", "b", "pp", "s", "ss", "j", "jj", "ch", "k", "t", "p", "h"],
+    nuclei: &[
         "a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo", "we", "wi", "yu",
         "eu", "ui", "i",
-    ];
-    product(&initials, &vowels, &["", "k", "n", "t", "l", "m", "p", "ng", "g", "r"])
-}
+    ],
+    codas: &["", "k", "n", "t", "l", "m", "p", "ng", "g", "r"],
+    extras: &[],
+};
 
 /// The layer the extra lines at place `k` of the groups (1: the first under the line) read as:
 /// a romanisation when most of their words romanise the song's script, else a translation.
@@ -236,6 +243,7 @@ fn most(sorted: &[Script]) -> Option<Script> {
 #[cfg(test)]
 mod tests {
     use super::super::Lyrics;
+    use super::*;
 
     /// A duet's voices: tagged in the file, or given by a `.duet.lrc` of the same stamps.
     #[test]
@@ -310,5 +318,14 @@ mod tests {
     fn single_lines_stay_lines() {
         let l = Lyrics::parse("[00:01.00]a\n[00:02.00]b\n").unwrap();
         assert!(l.groups.iter().all(|g| g.layers.is_empty() && g.lines.len() == 1));
+    }
+
+    #[test]
+    fn static_syllable_tables_segment_korean_and_extras() {
+        assert!(segments("saranghae", &KOREAN));
+        assert!(segments("annyeong", &KOREAN));
+        assert!(segments("matcha", &ROMAJI));
+        assert!(segments("ng", &JYUTPING));
+        assert!(!segments("xyz", &PINYIN));
     }
 }

@@ -41,19 +41,24 @@ impl Player {
     /// fetched again.
     #[cfg(all(feature = "test-support", windows))] // the screenshot suites (Windows only)
     pub fn prefetch_thumbs_now(&mut self, ui: &mut Ui) {
-        self.plugin.prefetch = None;
+        self.plugin.prefetch = crate::plugins::Prefetch::Idle;
         self.prefetch_thumbs(ui);
     }
 
     pub(crate) fn prefetch_thumbs(&mut self, ui: &mut Ui) {
-        if self.plugin.prefetch == Some(self.lists.list_version) {
-            if let Some(rest) = self.plugin.prefetch_waiting.take() {
+        let version = self.lists.list_version;
+        match std::mem::take(&mut self.plugin.prefetch) {
+            crate::plugins::Prefetch::Waiting { version: v, rest } if v == version => {
                 self.prefetch_more(ui, rest);
+                return;
             }
-            return;
+            crate::plugins::Prefetch::Running { version: v } if v == version => {
+                self.plugin.prefetch = crate::plugins::Prefetch::Running { version: v };
+                return;
+            }
+            _ => {}
         }
-        self.plugin.prefetch = Some(self.lists.list_version);
-        self.plugin.prefetch_waiting = None;
+        self.plugin.prefetch = crate::plugins::Prefetch::Running { version };
         // The plugin of each online song, if it offers `thumbs`.
         let able: HashSet<String> = self
             .plugin
@@ -79,10 +84,12 @@ impl Player {
         if rest.is_empty() {
             return;
         }
+        let version = self.lists.list_version;
         if self.plugin.net_busy.load(Relaxed) > 0 {
-            self.plugin.prefetch_waiting = Some(rest);
+            self.plugin.prefetch = crate::plugins::Prefetch::Waiting { version, rest };
             return;
         }
+        self.plugin.prefetch = crate::plugins::Prefetch::Running { version };
         let (busy, acc) = (self.plugin.net_busy.clone(), self.plugin.accounts.clone());
         let task = ui.spawn_waiting(
             move |cancel| {

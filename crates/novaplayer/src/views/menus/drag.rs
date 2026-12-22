@@ -92,9 +92,8 @@ pub(crate) fn open_drag_menu(p: &mut Player, ui: &mut Ui) {
         show(v, ui, Place::on(name, Side::Below, Along::Start, 4.0).shift(-8.0).fixed(), None);
         // The reveal's own timing: in over 167 ms on the standard curve, no travel.
         v.menus.main.enter_as(Pose::CLEAR_PLACED, 0.167, Ease::Standard);
-        // The drag owns the pointer: the plate takes no press, and no press outside closes it.
-        let menu_id = menu;
-        ui.remove_popup(menu_id);
+        // The drag still controls the pointer: dismiss popup tracking without bypassing Flyout.
+        ui.remove_popup(menu);
     });
     p.menus.drag.shown = true;
     p.menus.drag.came = true;
@@ -107,12 +106,18 @@ pub(crate) fn hide_drag_menu(p: &mut Player, ui: &mut Ui) {
     }
     p.menus.drag.shown = false;
     p.menus.drag.over = None;
-    let menu = p.id("flyout");
-    p.menus.open = None;
-    // Out over 333 ms, accelerating away.
-    ui.tree.set_visual(menu, |v| v.hit = false);
-    let end = ui.tree.exit(menu, Pose::CLEAR, 0.333, Ease::Accelerate, ui.now(), Then::Hide);
-    p.menus.clock.at(end);
+    p.views(|v, _| {
+        let menu = v.menus.ids(ui, v.doc).flyout;
+        // Run Flyout's normal close path so pending placement, scroll glide, focus and popup
+        // bookkeeping are all cleaned up in one place.
+        let closed_at = v.menus.main.close(ui, menu);
+        v.menus.open = None;
+        if closed_at.is_some() {
+            // Out over 333 ms, accelerating away.
+            let end = ui.tree.exit(menu, Pose::CLEAR, 0.333, Ease::Accelerate, ui.now(), Then::Hide);
+            v.menus.clock.at(end);
+        }
+    });
 }
 
 /// Every turn: the target goes once its time is up.

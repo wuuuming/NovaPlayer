@@ -639,7 +639,7 @@ dependencies = [
 [[package]]
 name = "cpal"
 version = "0.15.3"
-source = "git+https://github.com/wuuuming/Player-Core.git?rev=dbbe0ac9594801e43fcd83803b839e2b907cd73f#dbbe0ac9594801e43fcd83803b839e2b907cd73f"
+source = "git+https://github.com/wuuuming/Player-Core.git?rev=787cd05f7a7dfd55a0ed33dad9e360081e13d64a#787cd05f7a7dfd55a0ed33dad9e360081e13d64a"
 dependencies = [
  "alsa",
  "asio-sys",
@@ -1386,8 +1386,8 @@ checksum = "490cc448043f947bae3cbee9c203358d62dbee0db12107a74be5c30ccfd09771"
 
 [[package]]
 name = "media-io"
-version = "0.0.1"
-source = "git+https://github.com/wuuuming/Player-Core.git?rev=dbbe0ac9594801e43fcd83803b839e2b907cd73f#dbbe0ac9594801e43fcd83803b839e2b907cd73f"
+version = "0.0.2"
+source = "git+https://github.com/wuuuming/Player-Core.git?rev=787cd05f7a7dfd55a0ed33dad9e360081e13d64a#787cd05f7a7dfd55a0ed33dad9e360081e13d64a"
 
 [[package]]
 name = "memchr"
@@ -1523,12 +1523,12 @@ dependencies = [
 
 [[package]]
 name = "nova-icons"
-version = "0.0.2"
-source = "git+https://github.com/wuuuming/NovaUI.git?rev=1d62de1a783fb7fb985e8d02c52984f7e445b2de#1d62de1a783fb7fb985e8d02c52984f7e445b2de"
+version = "0.0.3"
+source = "git+https://github.com/wuuuming/NovaUI.git?rev=dc0c16812630475f10ff5bd6485818da6c62ab3d#dc0c16812630475f10ff5bd6485818da6c62ab3d"
 
 [[package]]
 name = "novaplayer"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "image",
  "miniz_oxide 0.8.9",
@@ -1582,8 +1582,8 @@ dependencies = [
 
 [[package]]
 name = "novaui"
-version = "0.0.2"
-source = "git+https://github.com/wuuuming/NovaUI.git?rev=1d62de1a783fb7fb985e8d02c52984f7e445b2de#1d62de1a783fb7fb985e8d02c52984f7e445b2de"
+version = "0.0.3"
+source = "git+https://github.com/wuuuming/NovaUI.git?rev=dc0c16812630475f10ff5bd6485818da6c62ab3d#dc0c16812630475f10ff5bd6485818da6c62ab3d"
 dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
@@ -1617,8 +1617,8 @@ dependencies = [
 
 [[package]]
 name = "novaui-shaders"
-version = "0.0.2"
-source = "git+https://github.com/wuuuming/NovaUI.git?rev=1d62de1a783fb7fb985e8d02c52984f7e445b2de#1d62de1a783fb7fb985e8d02c52984f7e445b2de"
+version = "0.0.3"
+source = "git+https://github.com/wuuuming/NovaUI.git?rev=dc0c16812630475f10ff5bd6485818da6c62ab3d#dc0c16812630475f10ff5bd6485818da6c62ab3d"
 dependencies = [
  "naga",
 ]
@@ -1933,8 +1933,8 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "player-core"
-version = "0.0.1"
-source = "git+https://github.com/wuuuming/Player-Core.git?rev=dbbe0ac9594801e43fcd83803b839e2b907cd73f#dbbe0ac9594801e43fcd83803b839e2b907cd73f"
+version = "0.0.2"
+source = "git+https://github.com/wuuuming/Player-Core.git?rev=787cd05f7a7dfd55a0ed33dad9e360081e13d64a#787cd05f7a7dfd55a0ed33dad9e360081e13d64a"
 dependencies = [
  "asio-sys",
  "cc",

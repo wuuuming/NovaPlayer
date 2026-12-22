@@ -4,6 +4,7 @@
 //! Numbers retain the historical f64 representation (integers above 2^53 may round).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -87,9 +88,51 @@ pub fn obj(fields: Vec<(&str, Value)>) -> Value {
 
 /// One line of JSON (no newlines: strings escape them).
 pub fn write(v: &Value) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(estimate_cap(v));
     put(v, &mut out);
     out
+}
+
+fn estimate_cap(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) => 8,
+        Value::Num(_) => 20,
+        Value::Str(s) => s.len() + 2,
+        Value::Arr(a) => 2 + a.iter().map(|x| estimate_cap_shallow(x) + 1).sum::<usize>(),
+        Value::Obj(m) => 2 + m.iter().map(|(k, x)| k.len() + estimate_cap_shallow(x) + 4).sum::<usize>(),
+    }
+}
+
+fn estimate_cap_shallow(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) => 5,
+        Value::Num(_) => 16,
+        Value::Str(s) => s.len() + 2,
+        Value::Arr(a) => 2 + a.len() * 8,
+        Value::Obj(m) => 2 + m.len() * 16,
+    }
+}
+
+fn put_str(s: &str, out: &mut String) {
+    out.push('"');
+    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.push_str(s);
+    } else {
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+    }
+    out.push('"');
 }
 
 fn put(v: &Value, out: &mut String) {
@@ -98,27 +141,13 @@ fn put(v: &Value, out: &mut String) {
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Num(n) if n.is_finite() => {
             if n.fract() == 0.0 && n.abs() < 9.0e15 {
-                out.push_str(&format!("{}", *n as i64));
+                let _ = write!(out, "{}", *n as i64);
             } else {
-                out.push_str(&format!("{n}"));
+                let _ = write!(out, "{n}");
             }
         }
         Value::Num(_) => out.push_str("null"),
-        Value::Str(s) => {
-            out.push('"');
-            for c in s.chars() {
-                match c {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                    c => out.push(c),
-                }
-            }
-            out.push('"');
-        }
+        Value::Str(s) => put_str(s, out),
         Value::Arr(a) => {
             out.push('[');
             for (i, x) in a.iter().enumerate() {
@@ -135,7 +164,7 @@ fn put(v: &Value, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                put(&Value::Str(k.clone()), out);
+                put_str(k, out);
                 out.push(':');
                 put(x, out);
             }

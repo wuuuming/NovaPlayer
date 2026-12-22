@@ -84,7 +84,7 @@ pub(crate) fn open_pick(v: &mut Views, ui: &mut Ui, m: &Models, pos: Option<usiz
     let (add, mov) = if pos.is_some() { ("rm-add.item", "rm-mv.item") } else { ("sm-add.item", "sm-mv.item") };
     let row = v.doc.get(if mv { mov } else { add });
     let (Some(row), true) = (row, is_open(v, |k| matches!(k, Kind::Row | Kind::Selection))) else { return };
-    let again = v.menus.pick == Some((pos, mv));
+    let again = matches!(v.menus.side_open, Some(SideKind::Pick { pos: p, mv: m }) if p == pos && m == mv);
     close_plugin_flyout(v, ui);
     for name in [add, mov] {
         if let Some(r) = v.doc.get(name) {
@@ -97,7 +97,7 @@ pub(crate) fn open_pick(v: &mut Views, ui: &mut Ui, m: &Models, pos: Option<usiz
     let host = v.id("plugin-flyout");
     let panel = v.menus.side.reset(ui, host);
     v.doc.prune(ui);
-    v.menus.pick = Some((pos, mv));
+    v.menus.side_open = Some(SideKind::Pick { pos, mv });
     let put = |list| match (pos, mv) {
         (Some(pos), true) => Command::MoveRow(pos, list),
         (Some(pos), false) => Command::AddRow(pos, list),

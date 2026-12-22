@@ -7,14 +7,20 @@ use kit::json::{self, Value};
 use kit::responses::{Quality, UserList};
 use kit::util;
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
+
+#[derive(Default)]
+struct AnonState {
+    cookie: Option<String>,
+    attempted: bool,
+}
 
 pub struct Client {
     http: Http,
     /// The anonymous MUSIC_A cookie (fetched lazily; login-less calls need it).
-    anonymous: Option<String>,
-    anonymous_attempted: bool,
+    anonymous: Mutex<AnonState>,
     device_id: String,
 }
 
@@ -34,17 +40,17 @@ impl Client {
     pub fn new() -> Self {
         Client {
             http: Http::new(std::time::Duration::from_secs(10)),
-            anonymous: None,
-            anonymous_attempted: false,
+            anonymous: Mutex::new(AnonState::default()),
             device_id: (0..52).map(|_| b"0123456789ABCDEF"[rand_index()]).map(char::from).collect(),
         }
     }
 
-    pub fn begin_call(&mut self, call: &str) {
+    pub fn begin_call(&self, call: &str) {
         self.http.begin_call(call);
         // A transient anonymous-registration failure may retry on the next host call,
         // never on every fallback/batch inside this one.
-        self.anonymous_attempted = self.anonymous.is_some();
+        let mut anon = self.anonymous.lock().unwrap_or_else(|e| e.into_inner());
+        anon.attempted = anon.cookie.is_some();
     }
 
     /// The token is the cookie string the sign-in returned ("MUSIC_U=…; __csrf=…").
@@ -73,8 +79,9 @@ impl Client {
         }
         let mut cookies = cookies;
         if !cookies.iter().any(|(k, _)| k == "MUSIC_U") {
-            if let Some(a) = &self.anonymous {
-                cookies.push(("MUSIC_A".into(), a.clone()));
+            let anon = self.anonymous.lock().unwrap_or_else(|e| e.into_inner()).cookie.clone();
+            if let Some(a) = anon {
+                cookies.push(("MUSIC_A".into(), a));
             }
         }
         if !path.contains("login") {
@@ -93,25 +100,42 @@ impl Client {
     }
 
     /// Calls with the account's cookies (or anonymous ones).
-    pub(super) fn call(&mut self, path: &str, data: Value, token: Option<&str>) -> Result<Answer, String> {
+    pub(super) fn call(&self, path: &str, data: Value, token: Option<&str>) -> Result<Answer, String> {
         let cookies = Self::token_cookies(token);
-        if token.is_none() && !self.anonymous_attempted {
-            self.anonymous_attempted = true;
-            // No account: register an anonymous device first (its MUSIC_A unlocks guest calls).
-            let username = crate::crypto::anonymous_username(&self.device_id);
-            let mut m = BTreeMap::new();
-            m.insert("username".into(), Value::str(username));
-            if let Ok(a) = self.weapi("register/anonimous", Value::Obj(m), Vec::new()) {
-                self.anonymous = a.cookies.iter().find(|(k, _)| k == "MUSIC_A").map(|(_, v)| v.clone());
+        if token.is_none() {
+            let should_register = {
+                let mut anon = self.anonymous.lock().unwrap_or_else(|e| e.into_inner());
+                if !anon.attempted {
+                    anon.attempted = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_register {
+                // No account: register an anonymous device first (its MUSIC_A unlocks guest calls).
+                let username = crate::crypto::anonymous_username(&self.device_id);
+                let mut m = BTreeMap::new();
+                m.insert("username".into(), Value::str(username));
+                if let Ok(a) = self.weapi("register/anonimous", Value::Obj(m), Vec::new()) {
+                    let cookie = a.cookies.iter().find(|(k, _)| k == "MUSIC_A").map(|(_, v)| v.clone());
+                    self.anonymous.lock().unwrap_or_else(|e| e.into_inner()).cookie = cookie;
+                }
             }
         }
-        self.weapi(path, data, cookies)
+        let ans = self.weapi(path, data, cookies)?;
+        if token.is_none() && matches!(ans.body.get("code").and_then(Value::as_u64), Some(301 | 302 | 401)) {
+            let mut anon = self.anonymous.lock().unwrap_or_else(|e| e.into_inner());
+            anon.cookie = None;
+            anon.attempted = false;
+        }
+        Ok(ans)
     }
 
     // ---- calls the protocol needs ------------------------------------------------------
 
     /// `signin` (qr): a unikey; the QR encodes the login page URL carrying it.
-    pub fn qr_unikey(&mut self) -> Result<String, String> {
+    pub fn qr_unikey(&self) -> Result<String, String> {
         let a = self.call("login/qrcode/unikey", json::obj(vec![("type", Value::Num(3.0))]), None)?;
         a.body
             .get("unikey")
@@ -121,7 +145,7 @@ impl Client {
     }
 
     /// `signin_poll`: the QR's state; on 803 the cookies hold the account.
-    pub fn qr_check(&mut self, key: &str) -> Result<QrStatus, String> {
+    pub fn qr_check(&self, key: &str) -> Result<QrStatus, String> {
         let a = self.call(
             "login/qrcode/client/login",
             json::obj(vec![("key", Value::str(key)), ("type", Value::Num(3.0))]),
@@ -133,7 +157,7 @@ impl Client {
     }
 
     /// The account's (uid, nickname) for the token.
-    pub fn account(&mut self, token: &str) -> Result<(u64, String), String> {
+    pub fn account(&self, token: &str) -> Result<(u64, String), String> {
         let a = self.call("nuser/account/get", Value::Obj(BTreeMap::new()), Some(token))?;
         let uid = a
             .body
@@ -150,7 +174,7 @@ impl Client {
     }
 
     /// The account's own playlists (user/playlist; the first is 我喜欢的音乐).
-    pub fn user_playlists(&mut self, token: &str) -> Result<Vec<UserList>, String> {
+    pub fn user_playlists(&self, token: &str) -> Result<Vec<UserList>, String> {
         let (uid, _) = self.account(token)?;
         let a = self.call(
             "user/playlist",
@@ -183,7 +207,7 @@ impl Client {
     }
 
     /// A playlist's songs (v6/playlist/detail): (id, title, artist, album, seconds).
-    pub fn playlist(&mut self, id: u64, token: Option<&str>) -> Result<(String, Vec<Song>), String> {
+    pub fn playlist(&self, id: u64, token: Option<&str>) -> Result<(String, Vec<Song>), String> {
         let a = self.call(
             "v6/playlist/detail",
             json::obj(vec![("id", Value::Num(id as f64)), ("n", Value::Num(100000.0)), ("s", Value::Num(8.0))]),
@@ -265,7 +289,7 @@ impl Client {
     /// The playable address at the highest level the account may use, up to `cap`
     /// (song_url_v1.js). The service itself steps down to what the account may play and says
     /// which level it gave; an empty answer steps down one level. → (url, level).
-    pub fn stream_url(&mut self, id: u64, cap: &str, token: Option<&str>) -> Result<(String, String), String> {
+    pub fn stream_url(&self, id: u64, cap: &str, token: Option<&str>) -> Result<(String, String), String> {
         let from = LEVELS.iter().position(|l| l.0 == cap).unwrap_or(DEFAULT_LEVEL);
         for (level, ..) in &LEVELS[from..] {
             let data = json::obj(vec![
@@ -299,7 +323,7 @@ impl Client {
 
     /// The levels this song exists in (song/music/detail/get), highest first:
     /// (level, name, "96 kHz / 24-bit FLAC").
-    pub fn qualities(&mut self, id: u64, token: Option<&str>) -> Result<Vec<Quality>, String> {
+    pub fn qualities(&self, id: u64, token: Option<&str>) -> Result<Vec<Quality>, String> {
         let a = self.call("song/music/detail/get", json::obj(vec![("songId", Value::str(id.to_string()))]), token)?;
         let d = a
             .body
@@ -319,7 +343,7 @@ impl Client {
         Ok(out)
     }
 
-    pub fn logout(&mut self, token: &str) {
+    pub fn logout(&self, token: &str) {
         let _ = self.call("logout", Value::Obj(BTreeMap::new()), Some(token));
     }
 }

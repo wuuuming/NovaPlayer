@@ -56,7 +56,7 @@ pub struct KeptGain {
 impl KeptGain {
     pub fn load(file: Option<PathBuf>) -> Self {
         let gain =
-            file.as_deref().and_then(|f| std::fs::read_to_string(f).ok()).map_or(Gain::FULL, |t| Gain::parse(&t));
+            file.as_deref().and_then(|f| crate::files::read_kept(f, |t| Some(Gain::parse(t)))).unwrap_or(Gain::FULL);
         KeptGain { gain, file, written: gain }
     }
 

@@ -81,6 +81,11 @@ pub struct SettingsPage {
     crumbs: Option<(Level, i32)>,
     /// The sliders of an effect's parameters as built.
     sliders: Vec<Slider>,
+    /// The rows of an effect's parameters as built (`params_read` compares against the model
+    /// directly without DOM reverse-lookups).
+    param_rows: Vec<ParamRow>,
+    /// Whether the empty-params placeholder row (`ep-none`) is currently built.
+    has_params_empty_row: bool,
     /// The slider being dragged (its bar); `stale`: the parameters changed meanwhile in a way
     /// only building the level again shows, done when it is let go.
     pub dragging: Option<Id>,
@@ -89,6 +94,11 @@ pub struct SettingsPage {
     /// one built again in its place, on that level, moves from how the one before stood.
     switches: Vec<(String, bool, switch::Parts)>,
     switches_for: Option<Level>,
+    switch_skin_base: Option<SwitchSkinBase>,
+    /// Cached `(output.version, strings.version)` for which `output::present_drops` last ran.
+    pub output_drops_key: Option<(u64, u64)>,
+    /// Last `(effect_index, params_version)` synced into the effect params view.
+    params_version: Option<(usize, u64)>,
     was: Vec<(String, switch::Was)>,
 }
 
@@ -106,21 +116,50 @@ impl SettingsPage {
             trail: Default::default(),
             crumbs: Default::default(),
             sliders: Default::default(),
+            param_rows: Default::default(),
+            has_params_empty_row: false,
             dragging: Default::default(),
             stale: Default::default(),
             switches: Default::default(),
             switches_for: Default::default(),
+            switch_skin_base: None,
+            output_drops_key: None,
+            params_version: None,
             was: Default::default(),
         }
     }
 }
 
-/// A slider of an effect's parameter (`ParamSlider` in `player.nui`, instance `name`):
+/// A built effect parameter row's cached handles and identity for in-place updates.
+struct ParamRow {
+    id: u32,
+    name: String,
+    /// Switch text written at build time when this row is a toggle switch.
+    switch_words: Option<String>,
+    desc: Id,
+    drop_value: Option<Id>,
+    slider_bar: Option<Id>,
+}
+
+#[derive(Clone, Copy)]
+struct SwitchSkinBase {
+    travel: f32,
+    slide: f64,
+    slide_ease: Ease,
+    fade: f64,
+    resize: f64,
+    resize_ease: Ease,
+    rest: (f32, f32),
+    over: (f32, f32),
+    pressed: (f32, f32),
+}
+
+/// A slider of an effect's parameter (`ParamSlider` in `player.nui`):
 /// parameter `id`, `min` to `max` (whole steps only: `stepped`), of the effect at `at`.
 #[derive(Clone, Debug)]
 struct Slider {
-    name: String,
     bar: Id,
+    fill: Id,
     at: usize,
     id: u32,
     min: f64,
@@ -271,19 +310,11 @@ impl SettingsPage {
         if self.trail.is_empty() {
             return;
         }
-        // The whole trail first (it mostly fits); the crumbs' type and the separator's room are
-        // read off it as the sheet laid them (`style crumb`, `CrumbSep`, the row's gap).
-        self.fill_crumbs(ui, doc, 0);
-        let Some((size, weight)) = doc.get("crumb0.t").and_then(|t| match &ui.tree.el(t).content() {
-            Content::Text(c) => Some((c.size, c.weight)),
-            _ => None,
-        }) else {
-            return;
-        };
-        let icon = doc.get("crumb0-sep.sep").map_or(0.0, |s| match &ui.tree.el(s).content() {
-            Content::Icon(i) => i.size,
-            _ => 0.0,
-        });
+        // Match `style crumb`, `CrumbSep`, and `#settings-crumbs` gap directly from the sheet so
+        // the breadcrumb tree is built exactly once.
+        let size = doc.num("title_size");
+        let weight = (600.0 - doc.num("heading_lighten")).round() as u16;
+        let icon = 16.0 * crate::views::layout::Scale::of(doc).text;
         let sep = (icon + 2.0 * ui.tree.el(row).layout().gap) * ui.scale();
         let widths: Vec<f32> = self.trail.iter().map(|(t, _)| ui.text_width(t, size, weight)).collect();
         let more = ui.text_width("\u{2026}", size, weight) + sep;
@@ -293,19 +324,12 @@ impl SettingsPage {
         };
         let last = self.trail.len() - 1;
         let from = (0..last).find(|&k| fits(k)).unwrap_or(last);
-        if from > 0 {
-            doc.clear(ui, row);
-            self.fill_crumbs(ui, doc, from);
-        }
+        self.fill_crumbs(ui, doc, from);
         // The chevrons centre on the words' capitals (macOS centres a symbol in text so), not on
         // their line's middle, which Noto Sans' short descent leaves above the capitals'.
         let dy = ui.font_metrics(size, weight).cap_middle();
-        for k in self
-            .trail
-            .iter()
-            .enumerate()
-            .map(|(k, _)| format!("crumb{k}-sep.sep"))
-            .chain(["crumb-up-sep.sep".to_owned()])
+        for k in
+            (from..last).map(|k| format!("crumb{k}-sep.sep")).chain((from > 0).then(|| "crumb-up-sep.sep".to_owned()))
         {
             if let Some(sep) = doc.get(&k) {
                 ui.tree.set_translate(sep, 0.0, dy);
@@ -416,6 +440,8 @@ fn build(v: &mut Views, ui: &mut Ui, m: &Models) {
         }
     }
     v.settings_page.sliders.clear();
+    v.settings_page.param_rows.clear();
+    v.settings_page.has_params_empty_row = false;
     v.settings_page.dragging = None;
     v.settings_page.stale = false;
     let level = v.settings_page.level.clone();
@@ -449,6 +475,11 @@ fn build(v: &mut Views, ui: &mut Ui, m: &Models) {
         ui.tree.set_layout(c, |l| l.display = if c == own { Display::Flex } else { Display::None });
     }
     let page = &mut v.settings_page;
+    page.params_version = match level {
+        Level::Effect(at) => Some((at, m.playback.effects.params_version)),
+        _ => None,
+    };
+    page.was.clear();
     page.trail = trail;
     page.crumbs = None;
     page.place(ui, v.doc);
@@ -518,35 +549,70 @@ fn toggle(v: &mut Views, ui: &mut Ui, card: Option<Id>, on: bool, words: &str, c
         fill: id("fill"),
     };
     let was = v.settings_page.was.iter().find(|(n, _)| n == name).map(|(_, w)| *w);
-    switch::show(ui, parts, switch_skin(v.doc), on, was, ui.now());
+    let skin = switch_skin_cached(&mut v.settings_page.switch_skin_base, v.doc);
+    switch::show(ui, parts, skin, on, was, ui.now());
     v.settings_page.switches.push((name.to_owned(), on, parts));
 }
 
 /// The switches' motion (`switch_*` in `player.nui`).
-fn switch_skin(doc: &Doc) -> switch::Skin {
-    let t = crate::views::layout::Scale::of(doc).text;
-    let ease = |k: &str| crate::views::sheet_ease(doc, &format!("switch_{k}_"));
+fn switch_skin_base(doc: &Doc) -> SwitchSkinBase {
     // The knob's box is its pressed size; a size is its height's scale and its width's share.
     let (press, over) = (doc.num("switch_knob_press"), doc.num("switch_knob_over"));
     let size = |w: f32, h: f32| (h / over, w / (press * h / over));
-    switch::Skin {
-        travel: doc.num("switch_travel") * t,
+    SwitchSkinBase {
+        travel: doc.num("switch_travel"),
         slide: doc.num("switch_slide") as f64,
-        slide_ease: ease("slide"),
+        slide_ease: crate::views::sheet_ease4(
+            doc,
+            "switch_slide_x1",
+            "switch_slide_y1",
+            "switch_slide_x2",
+            "switch_slide_y2",
+        ),
         fade: doc.num("switch_fade") as f64,
         resize: doc.num("switch_resize") as f64,
-        resize_ease: ease("resize"),
+        resize_ease: crate::views::sheet_ease4(
+            doc,
+            "switch_resize_x1",
+            "switch_resize_y1",
+            "switch_resize_x2",
+            "switch_resize_y2",
+        ),
         rest: size(doc.num("switch_knob"), doc.num("switch_knob")),
         over: size(over, over),
         pressed: size(press, over),
     }
 }
 
+fn switch_skin_cached(slot: &mut Option<SwitchSkinBase>, doc: &Doc) -> switch::Skin {
+    let base = crate::views::cached_skin(slot, || switch_skin_base(doc));
+    let t = crate::views::layout::Scale::of(doc).text;
+    switch::Skin {
+        travel: base.travel * t,
+        slide: base.slide,
+        slide_ease: base.slide_ease,
+        fade: base.fade,
+        resize: base.resize,
+        resize_ease: base.resize_ease,
+        rest: base.rest,
+        over: base.over,
+        pressed: base.pressed,
+    }
+}
+
+#[cfg(test)]
+fn switch_skin(doc: &Doc) -> switch::Skin {
+    let mut slot = None;
+    switch_skin_cached(&mut slot, doc)
+}
+
 /// The pointer's hold on a switch changed (`Event::Hover`, `Event::Pressed` on `id`): its knob
 /// takes the size for it.
-pub fn switch_felt(v: &Views, ui: &mut Ui, id: Id) {
+pub fn switch_felt(v: &mut Views, ui: &mut Ui, id: Id) {
     if let Some((_, _, parts)) = v.settings_page.switches.iter().find(|(_, _, p)| p.root == id || p.track == id) {
-        switch::feel(ui, *parts, switch_skin(v.doc), ui.now());
+        let parts = *parts;
+        let skin = switch_skin_cached(&mut v.settings_page.switch_skin_base, v.doc);
+        switch::feel(ui, parts, skin, ui.now());
     }
 }
 
@@ -629,6 +695,7 @@ fn build_effect(v: &mut Views, ui: &mut Ui, m: &Models, deep: Id, at: usize) {
     if params.is_empty() {
         let title = ui.t("effects.params.none", &[]);
         item(v, ui, group, &title, "", "ep-none");
+        v.settings_page.has_params_empty_row = true;
     }
     let mut module = "";
     let mut under_heading = false;
@@ -643,33 +710,54 @@ fn build_effect(v: &mut Views, ui: &mut Ui, m: &Models, deep: Id, at: usize) {
         // A switch says its value itself.
         let switch = p.stepped && p.choices.len() == 2 && !p.read_only;
         let desc = if switch { "" } else { p.text.as_str() };
-        let c = item(v, ui, group, &p.name, desc, &format!("ep{k}"));
+        let row_name = format!("ep{k}");
+        let c = item(v, ui, group, &p.name, desc, &row_name);
         // A module's first row stays with its name: no seam between them.
         if std::mem::take(&mut under_heading) {
-            ui.tree.set_layout(v.doc.id(&format!("ep{k}.rule")), |l| l.height = Len::Px(0.0));
+            ui.tree.set_layout(v.doc.id(&format!("{row_name}.rule")), |l| l.height = Len::Px(0.0));
         }
-        let Some(c) = c.filter(|_| !p.read_only) else { continue };
-        if switch {
-            let on = p.value >= p.max - 0.5;
-            let value = if on { p.min } else { p.max };
-            let command = Command::Param { at, id: p.id, value };
-            toggle(v, ui, Some(c), on, &p.choices[usize::from(on)], command, &format!("ep{k}-on"));
-        } else if p.stepped && p.choices.len() > 2 {
-            let action = Command::ParamDrop { at, id: p.id }.to_string();
-            let name = format!("ep{k}-drop");
-            if v.doc.instantiate(ui, c, None, "Dropdown", &[Val::Str(action)], &name).is_ok() {
-                ui.tree.set_text(v.doc.id(&format!("{name}.value")), &p.text);
-            }
-        } else {
-            let name = format!("ep{k}-slider");
-            if v.doc.instantiate(ui, c, None, "ParamSlider", &[], &name).is_ok() {
-                let bar = v.doc.id(&format!("{name}.bar"));
-                ui.tree.set_semantics(bar, |a| a.label = Some(p.name.clone()));
-                let s = Slider { name, bar, at, id: p.id, min: p.min, max: p.max, stepped: p.stepped };
-                show_slider(v, ui, &s, p.value);
-                v.settings_page.sliders.push(s);
+        let Some(c) = c else { continue };
+        let desc_id = v.doc.id(&format!("{row_name}.desc"));
+        let mut switch_words = None;
+        let mut drop_value = None;
+        let mut slider_bar = None;
+        if !p.read_only {
+            if switch {
+                let on = p.value >= p.max - 0.5;
+                let value = if on { p.min } else { p.max };
+                let command = Command::Param { at, id: p.id, value };
+                let words = &p.choices[usize::from(on)];
+                toggle(v, ui, Some(c), on, words, command, &format!("{row_name}-on"));
+                switch_words = Some(words.clone());
+            } else if p.stepped && p.choices.len() > 2 {
+                let action = Command::ParamDrop { at, id: p.id }.to_string();
+                let name = format!("{row_name}-drop");
+                if v.doc.instantiate(ui, c, None, "Dropdown", &[Val::Str(action)], &name).is_ok() {
+                    let val_id = v.doc.id(&format!("{name}.value"));
+                    ui.tree.set_text(val_id, &p.text);
+                    drop_value = Some(val_id);
+                }
+            } else {
+                let name = format!("{row_name}-slider");
+                if v.doc.instantiate(ui, c, None, "ParamSlider", &[], &name).is_ok() {
+                    let bar = v.doc.id(&format!("{name}.bar"));
+                    let fill = v.doc.id(&format!("{name}.fill"));
+                    ui.tree.set_semantics(bar, |a| a.label = Some(p.name.clone()));
+                    let s = Slider { bar, fill, at, id: p.id, min: p.min, max: p.max, stepped: p.stepped };
+                    show_slider(v.doc, ui, &s, p.value);
+                    v.settings_page.sliders.push(s);
+                    slider_bar = Some(bar);
+                }
             }
         }
+        v.settings_page.param_rows.push(ParamRow {
+            id: p.id,
+            name: p.name.clone(),
+            switch_words,
+            desc: desc_id,
+            drop_value,
+            slider_bar,
+        });
     }
 }
 
@@ -678,23 +766,23 @@ const SLIDER_W: f32 = 200.0;
 const SLIDER_H: f32 = 6.0;
 
 /// A slider's fill at `value`: up to it, a round end at least (the face's volume bar).
-fn show_slider(v: &mut Views, ui: &mut Ui, s: &Slider, value: f64) {
+fn show_slider(doc: &Doc, ui: &mut Ui, s: &Slider, value: f64) {
     let span = s.max - s.min;
     // As a screen reader reads and sets it (`Event::Value`): a stepped one by one, else by a
     // twentieth of its span.
     let step = if s.stepped { 1.0 } else { span / 20.0 };
     ui.tree.set_semantics(s.bar, |a| a.range = Some(Range { value, min: s.min, max: s.max, step }));
     let frac = if span > 0.0 { ((value - s.min) / span).clamp(0.0, 1.0) as f32 } else { 0.0 };
-    let t = crate::views::layout::Scale::of(v.doc).text;
-    ui.tree.set_layout(v.doc.id(&format!("{}.fill", s.name)), |l| {
+    let t = crate::views::layout::Scale::of(doc).text;
+    ui.tree.set_layout(s.fill, |l| {
         l.width = Len::Px(SLIDER_W * t * frac);
         l.min_width = Len::Px(if frac > 0.0 { SLIDER_H * t } else { 0.0 });
     });
 }
 
 /// The slider whose bar is `id`, if one is built.
-fn slider(v: &Views, id: Id) -> Option<Slider> {
-    v.settings_page.sliders.iter().find(|s| s.bar == id).cloned()
+fn slider<'a>(v: &'a Views<'_>, id: Id) -> Option<&'a Slider> {
+    v.settings_page.sliders.iter().find(|s| s.bar == id)
 }
 
 /// A press or drag on slider `id` at `x`: the value there (whole for a stepped one), shown at
@@ -706,9 +794,10 @@ pub fn slide(v: &mut Views, ui: &mut Ui, id: Id, x: i32) -> Option<Command> {
     if s.stepped {
         value = value.round();
     }
+    let cmd = Command::Param { at: s.at, id: s.id, value };
+    show_slider(v.doc, ui, s, value);
     v.settings_page.dragging = Some(id);
-    show_slider(v, ui, &s, value);
-    Some(Command::Param { at: s.at, id: s.id, value })
+    Some(cmd)
 }
 
 /// A slider set by the keyboard or a screen reader (`Event::Value`): the value (whole for a
@@ -719,8 +808,9 @@ pub fn set_slider(v: &mut Views, ui: &mut Ui, id: Id, value: f64) -> Option<Comm
     if s.stepped {
         value = value.round();
     }
-    show_slider(v, ui, &s, value);
-    Some(Command::Param { at: s.at, id: s.id, value })
+    let cmd = Command::Param { at: s.at, id: s.id, value };
+    show_slider(v.doc, ui, s, value);
+    Some(cmd)
 }
 
 /// The slider let go: the level is built again if what changed meanwhile needs it.
@@ -735,41 +825,48 @@ pub fn slid(v: &mut Views, ui: &mut Ui, m: &Models) {
 /// keeps its thumb under the pointer); otherwise (others, a switch that turned) the level is
 /// built again, once a drag is over.
 pub fn params_read(v: &mut Views, ui: &mut Ui, m: &Models) {
-    if !v.settings_page.open || !matches!(v.settings_page.level, Level::Effect(_)) {
+    let Level::Effect(at) = v.settings_page.level else { return };
+    if !v.settings_page.open {
+        return;
+    }
+    let pk = (at, m.playback.effects.params_version);
+    if v.settings_page.params_version == Some(pk) && !v.settings_page.stale {
         return;
     }
     let shown = m.playback.effects.params.as_ref().map(|(_, params)| params);
-    let text = |ui: &Ui, name: String| v.doc.get(&name).and_then(|e| ui.tree.text_of(e)).map(str::to_owned);
-    let built = (0..).take_while(|k| v.doc.get(&format!("ep{k}.card")).is_some()).count();
+    let page = &v.settings_page;
     let same = shown.is_some_and(|params| {
         // Built with the parameters known: their rows, or the row saying there are none.
-        (built > 0 || v.doc.get("ep-none.card").is_some())
-            && built == params.len()
-            && params.iter().enumerate().all(|(k, p)| {
-                let switch = text(ui, format!("ep{k}-on.state"));
-                text(ui, format!("ep{k}.title")).as_deref() == Some(p.name.as_str())
-                    && switch.is_none_or(|words| words == p.text)
+        (!page.param_rows.is_empty() || page.has_params_empty_row)
+            && page.param_rows.len() == params.len()
+            && page.param_rows.iter().zip(params.iter()).all(|(row, p)| {
+                row.id == p.id
+                    && row.name == p.name
+                    && row.switch_words.as_deref().is_none_or(|words| words == p.text.as_str())
             })
     });
     if !same {
         if v.settings_page.dragging.is_some() {
             v.settings_page.stale = true;
         } else {
+            v.settings_page.params_version = Some(pk);
             build(v, ui, m);
         }
         return;
     }
+    v.settings_page.params_version = Some(pk);
     let Some(params) = shown else { return };
-    for (k, p) in params.iter().enumerate() {
-        if v.doc.get(&format!("ep{k}-on.state")).is_none() {
-            ui.tree.set_text(v.doc.id(&format!("ep{k}.desc")), &p.text);
+    for (row, p) in v.settings_page.param_rows.iter().zip(params.iter()) {
+        if row.switch_words.is_none() {
+            ui.tree.set_text(row.desc, &p.text);
         }
-        if let Some(e) = v.doc.get(&format!("ep{k}-drop.value")) {
+        if let Some(e) = row.drop_value {
             ui.tree.set_text(e, &p.text);
         }
-        let bar = v.doc.get(&format!("ep{k}-slider.bar"));
-        if let Some(s) = bar.filter(|bar| v.settings_page.dragging != Some(*bar)).and_then(|bar| slider(v, bar)) {
-            show_slider(v, ui, &s, p.value);
+        if let Some(bar) = row.slider_bar.filter(|bar| v.settings_page.dragging != Some(*bar)) {
+            if let Some(s) = v.settings_page.sliders.iter().find(|s| s.bar == bar) {
+                show_slider(v.doc, ui, s, p.value);
+            }
         }
     }
 }
@@ -1061,13 +1158,14 @@ fn font_choices(ui: &Ui) -> Vec<Choice> {
 }
 
 /// The font goes ahead of every text; an unknown family (uninstalled since) is the default.
-fn apply_font(ui: &mut Ui, _: &mut Views, value: Option<&str>) -> bool {
+fn apply_font(ui: &mut Ui, v: &mut Views, value: Option<&str>) -> bool {
     let family = value.filter(|f| !f.is_empty());
-    if family.is_some_and(|f| ui.tree.set_font(Some(f))) {
-        return true;
+    let applied = family.is_some_and(|f| ui.tree.set_font(Some(f)));
+    if !applied {
+        ui.tree.set_font(None);
     }
-    ui.tree.set_font(None);
-    false
+    v.now_playing.title_version = v.now_playing.title_version.wrapping_add(1);
+    applied
 }
 
 /// Automatic: two columns once the window is wide enough; single: one at every width.

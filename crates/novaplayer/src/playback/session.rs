@@ -123,10 +123,12 @@ impl Player {
         crate::plugins::client::play_event(&self.plugin.accounts, &path, "start", at);
         let task = if crate::plugins::client::parse(&path).is_some() {
             let song = song.clone();
+            let net_busy = self.plugin.net_busy.clone();
             // The words and lyrics land as soon as the plugin has them; the picture (a fetch of
             // its own) follows as a task of its own (`fetch_online_cover`).
             Some(ui.spawn_waiting(
                 move |_| {
+                    let _busy = crate::plugins::NetBusyGuard::acquire(net_busy);
                     use crate::plugins::client::{face_cover, face_words, TrackInfo, Words};
                     let plugin = crate::plugins::client::parse(&song.path).map(|(p, _)| p).unwrap_or_default();
                     let face = |f: &TrackInfo, art: Art, fetch| {
@@ -280,7 +282,7 @@ impl Player {
     }
 
     pub(crate) fn set_track_text(&mut self, title: &str, artist: &str, album: &str, res: &str, fade: bool) {
-        let option = self.playback.snap.option.as_ref().map(|(_, n)| n.clone()).unwrap_or_default();
+        let option = self.playback.snap.option.as_deref().map(|(_, n)| n.clone()).unwrap_or_default();
         let (res_main, res_note) = self.res_texts(res);
         let w = Words {
             title: title.into(),
@@ -432,10 +434,9 @@ impl Player {
         }
     }
 
-    /// Whether a song opened now plays: as the one before played, or was asked to (it may be
-    /// still opening).
+    /// Whether a song opened now plays: as the listener last asked.
     fn keeps_playing(&self) -> bool {
-        self.playback.snap.playing || self.playback.wants_play
+        self.playback.wants_play
     }
 
     /// The engine seeks: counted, so that a snapshot from before it does not move the bar back
@@ -443,6 +444,7 @@ impl Player {
     fn engine_seek(&mut self, to: Duration) {
         self.playback.engine.send(Cmd::Seek(to));
         self.playback.seeks_sent += 1;
+        self.playback.control_seq_sent += 1;
     }
 
     /// The playing song's plugin, its URI, and the option it declares (its name: "音质").
@@ -465,7 +467,7 @@ impl Player {
             .playback
             .snap
             .option
-            .as_ref()
+            .as_deref()
             .filter(|_| self.playback.snap_is_open())
             .map(|(_, n)| n.as_str())
             .unwrap_or("");
@@ -479,7 +481,7 @@ impl Player {
         if self.playback.snap.error.is_some() || self.playback.fallback.seen(version) {
             return;
         }
-        let Some((given, name)) = self.playback.snap.option.clone() else { return };
+        let Some((given, name)) = self.playback.snap.option.as_deref().cloned() else { return };
         let Some((plugin, _, what)) = self.option_plugin() else { return };
         let chosen = crate::plugins::client::option::get(&plugin);
         if self.playback.fallback.tell(version, &plugin, chosen.as_deref(), &given) {
@@ -508,7 +510,7 @@ impl Player {
     /// again at it, where it was, playing or not as it was.
     pub fn set_option(&mut self, ui: &mut Ui, v: &str) {
         let Some((plugin, _, _)) = self.option_plugin() else { return };
-        let same = self.playback.snap.option.as_ref().is_some_and(|(id, _)| id == v);
+        let same = self.playback.snap.option.as_deref().is_some_and(|(id, _)| id == v);
         crate::plugins::client::option::set(&plugin, v);
         self.keeping.changed(crate::app::kept::Kept::Options);
         self.playback.fallback.forget(&plugin);
@@ -620,8 +622,9 @@ impl Player {
             self.open_current(ui, Duration::ZERO, true);
             return;
         }
-        if self.playback.snap.playing {
+        if self.playback.wants_play {
             self.playback.engine.send(Cmd::Pause);
+            self.playback.control_seq_sent += 1;
             self.playback.rest();
             self.tell_plugin("pause", self.playback.snap.position);
         } else {
@@ -634,6 +637,7 @@ impl Player {
                 }
             }
             self.playback.engine.send(Cmd::Play);
+            self.playback.control_seq_sent += 1;
             self.playback.resume();
             self.tell_plugin("resume", self.playback.snap.position);
             self.playback.snap.at = Some(std::time::Instant::now());
@@ -678,14 +682,17 @@ impl Player {
     }
 
     pub fn set_volume(&mut self, v: f32) {
-        self.playback.volume = v.clamp(0.0, 1.0);
-        self.playback.engine.send(Cmd::Volume(self.playback.volume));
-        self.playback.gain_touched = true;
+        let level = v.clamp(0.0, 1.0);
+        if (self.playback.kept_gain.gain.level - level).abs() > f32::EPSILON {
+            self.playback.kept_gain.set(level);
+            self.playback.engine.send(Cmd::Volume(level));
+            self.keeping.changed(crate::app::kept::Kept::Volume);
+        }
     }
 
     /// 6.5: press mutes; again goes back to the last audible level (kept across runs).
     pub fn mute(&mut self) {
-        if self.playback.volume > 0.0 {
+        if self.playback.kept_gain.gain.level > 0.0 {
             self.set_volume(0.0);
         } else {
             let v = self.playback.kept_gain.gain.unmuted;
@@ -726,6 +733,7 @@ impl Player {
             Some(p) if p == queue.pos => {
                 self.engine_seek(Duration::ZERO);
                 self.playback.engine.send(Cmd::Play);
+                self.playback.control_seq_sent += 1;
             }
             Some(p) => self.play_pos(ui, p, true),
             None => {

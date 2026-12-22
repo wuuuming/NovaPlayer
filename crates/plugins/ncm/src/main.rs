@@ -43,16 +43,16 @@ fn song_id(reference: &str) -> Option<u64> {
 }
 
 fn main() {
-    let mut client = api::Client::new();
-    let mut unikey: Option<String> = None;
-    pipe::run("NetEase Cloud Music", |req| {
+    let client = api::Client::new();
+    let connect = std::sync::Mutex::new(kit::connect::ConnectSlot::<()>::default());
+    pipe::run_concurrent("NetEase Cloud Music", move |req| {
         client.begin_call(pipe::str_param(req, "call").unwrap_or(""));
         let credential = pipe::str_param(req, "credential").map(str::to_owned);
         match pipe::str_param(req, "call").unwrap_or("") {
             "connect.begin" => {
                 let key = client.qr_unikey()?;
                 let qr = format!("https://music.163.com/login?codekey={key}");
-                unikey = Some(key.clone());
+                connect.lock().unwrap_or_else(|e| e.into_inner()).begin(key.clone(), ());
                 pipe::ok(vec![
                     ("session".into(), Value::str(key)),
                     ("show".into(), kit::json::obj(vec![("qr", Value::str(qr))])),
@@ -61,18 +61,20 @@ fn main() {
                 ])
             }
             "connect.poll" => {
-                let Some(key) = unikey.clone().filter(|k| pipe::str_param(req, "session") == Some(k.as_str())) else {
+                let key = pipe::str_param(req, "session").map(str::to_owned);
+                if connect.lock().unwrap_or_else(|e| e.into_inner()).get(key.as_deref()).is_none() {
                     return pipe::fail(kit::pipe::tr("没有进行中的登录", "No sign-in in progress"));
-                };
+                }
+                let key = key.unwrap_or_default();
                 let status = client.qr_check(&key)?;
                 match status.code {
                     800 => {
-                        unikey = None;
+                        connect.lock().unwrap_or_else(|e| e.into_inner()).clear();
                         pipe::ok(vec![("state".into(), Value::str("expired"))])
                     }
                     801 | 802 => pipe::ok(vec![("state".into(), Value::str("waiting"))]),
                     803 => {
-                        unikey = None;
+                        connect.lock().unwrap_or_else(|e| e.into_inner()).clear();
                         // The account's cookies are the credential (the host keeps them in its
                         // vault and hands them back to this plugin only).
                         let pairs: Vec<(&str, &str)> =
@@ -94,29 +96,30 @@ fn main() {
                             ("display_name".into(), Value::str(name)),
                         ])
                     }
-                    _ => pipe::ok(vec![
-                        ("state".into(), Value::str("failed")),
-                        (
-                            "error".into(),
-                            Value::str(status.message.unwrap_or_else(|| {
-                                format!(
-                                    "{} ({})",
-                                    kit::pipe::tr("登录状态异常", "Unexpected sign-in state"),
-                                    status.code
-                                )
-                            })),
-                        ),
-                    ]),
+                    _ => {
+                        connect.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                        pipe::ok(vec![
+                            ("state".into(), Value::str("failed")),
+                            (
+                                "error".into(),
+                                Value::str(status.message.unwrap_or_else(|| {
+                                    format!(
+                                        "{} ({})",
+                                        kit::pipe::tr("登录状态异常", "Unexpected sign-in state"),
+                                        status.code
+                                    )
+                                })),
+                            ),
+                        ])
+                    }
                 }
             }
             "connect.cancel" => {
-                if pipe::str_param(req, "session") == unikey.as_deref() {
-                    unikey = None;
-                }
+                connect.lock().unwrap_or_else(|e| e.into_inner()).cancel(pipe::str_param(req, "session"));
                 pipe::ok(vec![])
             }
             "connect.end" => {
-                unikey = None;
+                connect.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 if let Some(c) = credential {
                     client.logout(&c);
                 }
@@ -181,7 +184,7 @@ fn main() {
                 let uris: Vec<&str> =
                     req.get("uris").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
                 let ids: Vec<u64> = uris.iter().filter_map(|u| song_id(u)).collect();
-                let got = client.thumbs(&ids, credential.as_deref());
+                let got = client.thumbs(&ids, credential.as_deref())?;
                 pipe::ok(vec![(
                     "thumbs".into(),
                     Value::Obj(got.into_iter().map(|(id, u)| (song_uri(id), Value::str(u))).collect()),
@@ -191,7 +194,7 @@ fn main() {
                 let Some(id) = song_id(pipe::str_param(req, "uri").unwrap_or("")) else {
                     return pipe::ok(vec![]);
                 };
-                pipe::ok(client.metadata(id, credential.as_deref()))
+                pipe::ok(client.metadata(id, credential.as_deref())?)
             }
             "play_event" => pipe::ok(vec![]),
             other => pipe::fail(format!("unknown call: {other}")),

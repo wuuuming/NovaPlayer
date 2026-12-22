@@ -4,12 +4,21 @@ use kit::json::{self, Value};
 
 impl Client {
     /// Small covers for many songs (v3/song/detail, up to 500 a request): id → 120 px cover URL.
-    pub fn thumbs(&mut self, ids: &[u64], token: Option<&str>) -> Vec<(u64, String)> {
+    pub fn thumbs(&self, ids: &[u64], token: Option<&str>) -> Result<Vec<(u64, String)>, String> {
         let mut out = Vec::new();
+        let mut any_ok = false;
+        let mut last_err = None;
         for batch in ids.chunks(500) {
             let c = batch.iter().map(|id| format!("{{\"id\":{id}}}")).collect::<Vec<_>>().join(",");
-            let Ok(a) = self.call("v3/song/detail", json::obj(vec![("c", Value::str(format!("[{c}]")))]), token) else {
-                continue;
+            let a = match self.call("v3/song/detail", json::obj(vec![("c", Value::str(format!("[{c}]")))]), token) {
+                Ok(a) => {
+                    any_ok = true;
+                    a
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
             };
             for s in a.body.get("songs").and_then(Value::as_array).into_iter().flatten() {
                 let (Some(id), Some(u)) =
@@ -22,45 +31,57 @@ impl Client {
                 }
             }
         }
-        out
+        if !ids.is_empty() && !any_ok {
+            return Err(last_err.unwrap_or_else(|| "thumbs failed".into()));
+        }
+        Ok(out)
     }
 
     /// Online metadata: the song's words, its cover, its lyrics (v3/song/detail, song/lyric/v1).
-    pub fn metadata(&mut self, id: u64, token: Option<&str>) -> Vec<(String, Value)> {
+    pub fn metadata(&self, id: u64, token: Option<&str>) -> Result<Vec<(String, Value)>, String> {
         let mut out: Vec<(String, Value)> = Vec::new();
         let detail =
             json::obj(vec![("c", Value::str(format!("[{{\"id\":{id}}}]"))), ("ids", Value::str(format!("[{id}]")))]);
-        if let Ok(a) = self.call("v3/song/detail", detail, token) {
-            if let Some(s) = a.body.get("songs").and_then(Value::as_array).and_then(|s| s.first()) {
-                let artist = s
-                    .get("ar")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter().filter_map(|x| x.get("name").and_then(Value::as_str)).collect::<Vec<_>>().join("/")
-                    })
-                    .unwrap_or_default();
-                for (k, v) in [
-                    ("title", s.get("name").and_then(Value::as_str).map(str::to_owned)),
-                    ("artist", Some(artist).filter(|a| !a.is_empty())),
-                    ("album", s.at(&["al", "name"]).and_then(Value::as_str).map(str::to_owned)),
-                    ("cover", s.at(&["al", "picUrl"]).and_then(Value::as_str).map(cover_url)),
-                    (
-                        "date",
-                        s.get("publishTime").and_then(Value::as_f64).map(|ms| {
-                            let days = (ms / 1000.0 / 86400.0) as i64;
-                            util_date(days)
-                        }),
-                    ),
-                ] {
-                    if let Some(v) = v {
-                        out.push((k.into(), Value::str(v)));
+        let mut detail_err = None;
+        match self.call("v3/song/detail", detail, token) {
+            Ok(a) => {
+                if let Some(s) = a.body.get("songs").and_then(Value::as_array).and_then(|s| s.first()) {
+                    let artist = s
+                        .get("ar")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter().filter_map(|x| x.get("name").and_then(Value::as_str)).collect::<Vec<_>>().join("/")
+                        })
+                        .unwrap_or_default();
+                    for (k, v) in [
+                        ("title", s.get("name").and_then(Value::as_str).map(str::to_owned)),
+                        ("artist", Some(artist).filter(|a| !a.is_empty())),
+                        ("album", s.at(&["al", "name"]).and_then(Value::as_str).map(str::to_owned)),
+                        ("cover", s.at(&["al", "picUrl"]).and_then(Value::as_str).map(cover_url)),
+                        (
+                            "date",
+                            s.get("publishTime").and_then(Value::as_f64).map(|ms| {
+                                let days = (ms / 1000.0 / 86400.0) as i64;
+                                util_date(days)
+                            }),
+                        ),
+                    ] {
+                        if let Some(v) = v {
+                            out.push((k.into(), Value::str(v)));
+                        }
                     }
                 }
             }
+            Err(e) => detail_err = Some(e),
         }
         // Word by word where the song has it (`song/lyric/v1`'s yrc), else the plain LRC.
         out.extend(self.lyrics(id, token));
-        out
+        if out.is_empty() {
+            if let Some(e) = detail_err {
+                return Err(e);
+            }
+        }
+        Ok(out)
     }
 }
 

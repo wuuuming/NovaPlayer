@@ -151,8 +151,8 @@ fn http_playback_pause_seek_and_failure() {
         duration: Some(Duration::from_secs(3)),
         rate: Some(48_000),
     });
-    // Snapshot.position comes from samples written minus PulseAudio latency, not UI's clock.
-    let s = wait(&engine, |s| s.error.is_some() || s.position > Duration::from_millis(400));
+    // Snapshot.position_now() extrapolates from the latest published anchor while the worker sleeps.
+    let s = wait(&engine, |s| s.error.is_some() || s.position_now() > Duration::from_millis(400));
     assert!(s.error.is_none() && s.playing && !s.ended, "{s:?}");
     engine.send(Cmd::Pause);
     let held = wait(&engine, |s| !s.playing);

@@ -587,7 +587,7 @@ pub fn run(p: &mut Player, ui: &mut Ui, c: Command) {
             let to = if s < 0 { pos.saturating_sub(d) } else { pos + d };
             p.seek(to);
         }
-        C::VolumeBy(v) => p.set_volume(p.playback.volume + v as f32 / 100.0),
+        C::VolumeBy(v) => p.set_volume(p.playback.kept_gain.gain.level + v as f32 / 100.0),
         C::Fullscreen => ui.window.set_fullscreen(!ui.window.fullscreen()),
         C::DesktopLyrics => {
             use crate::views::desktop_lyrics::SHOWN;
@@ -692,7 +692,10 @@ pub fn run(p: &mut Player, ui: &mut Ui, c: Command) {
             p.views(|v, m| open_sort_menu(v, ui, m, button));
         }
         // While the settings page is up, the menu button is its back button.
-        C::AppMenu if p.settings_page.open => p.settings_page.show(ui, &mut p.doc, false),
+        C::AppMenu if p.settings_page.open => {
+            p.views(|v, _| close_menus(v, ui));
+            p.settings_page.show(ui, &mut p.doc, false);
+        }
         C::AppMenu => {
             // Plugins copied into the folder by hand show once the scan lands.
             p.rescan_plugins(ui);
@@ -816,7 +819,8 @@ pub fn run(p: &mut Player, ui: &mut Ui, c: Command) {
         }
         C::PluginFlyout(id) => {
             // A row of the flyout opens its plugin's; the same row again closes it.
-            p.menus.plugin = if p.menus.plugin.as_deref() == Some(id.as_str()) { None } else { Some(id) };
+            let same = matches!(&p.menus.side_open, Some(crate::views::menus::SideKind::Plugin(cur)) if cur == &id);
+            p.menus.side_open = if same { None } else { Some(crate::views::menus::SideKind::Plugin(id)) };
             p.views(|v, m| open_app_menu(v, ui, m));
         }
         C::Connect(id) => {
@@ -846,7 +850,7 @@ pub fn run(p: &mut Player, ui: &mut Ui, c: Command) {
                 }
                 Err(e) => p.toast_error(ui, e),
             }
-            p.menus.plugin = None;
+            p.menus.side_open = None;
             refresh_plugins(p);
         }
         C::PluginInstall => {
@@ -886,7 +890,7 @@ pub fn run(p: &mut Player, ui: &mut Ui, c: Command) {
             let reload = p.plugin.registry.reloader();
             let task =
                 ui.spawn_waiting(move |_| reload(), |(enabled, list)| Landed(Job::PluginsReloaded(enabled, list)));
-            p.tasks.hold(Some(task));
+            p.tasks.slot(crate::app::jobs::SLOT_PLUGINS_RESCAN, Some(task));
         }
         C::PluginFolder => {
             if let Some(root) = p.plugin.registry.root.clone() {
@@ -956,6 +960,7 @@ pub fn run(p: &mut Player, ui: &mut Ui, c: Command) {
         }
         C::Param { at, id, value } => {
             p.playback.effects.set_param(at, id, value);
+            p.read_effect_params();
             p.views(|v, md| crate::views::settings_page::params_read(v, ui, md));
         }
         C::ParamDrop { at, id } => p.views(|v, md| crate::views::menus::dropdown::open_param(v, ui, md, at, id)),
@@ -991,6 +996,9 @@ fn output_chosen(p: &mut Player, ui: &mut Ui) {
 
 fn delete_list(p: &mut Player, ui: &mut Ui, id: u32) {
     let was_open = p.lists.shown_list.id == Some(id);
+    if p.lists.switching == Some(id) {
+        p.lists.switching = None;
+    }
     if let Some(q) = p.lists.playing_list.as_mut().filter(|q| q.id == Some(id)) {
         q.id = None;
     }
@@ -1001,9 +1009,11 @@ fn delete_list(p: &mut Player, ui: &mut Ui, id: u32) {
     match p.lists.store.entries.first().map(|e| e.id) {
         Some(n) => {
             p.lists.shown_list.id = None;
+            p.lists.switching = None;
             p.switch_list(ui, n);
         }
         None => {
+            p.lists.switching = None;
             p.stop(ui);
             p.lists.show_default(ui);
             p.shown_list_moved();
@@ -1012,9 +1022,9 @@ fn delete_list(p: &mut Player, ui: &mut Ui, id: u32) {
 }
 
 /// A plugin changed (its state, its connection): what shows the plugins shows it again, at
-/// this turn's presentation (`ViewAsk::RefreshPlugins`).
+/// this turn's presentation (`refresh_plugins`).
 fn refresh_plugins(p: &mut Player) {
-    p.view_asks.push(crate::app::ViewAsk::RefreshPlugins);
+    p.refresh_plugins = true;
 }
 
 /// Finishes what a command asked the system for (`Answer`), once it has answered.

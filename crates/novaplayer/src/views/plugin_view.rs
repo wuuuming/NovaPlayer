@@ -74,7 +74,7 @@ impl PluginView {
         let conn = connect.map(|c| match (&who, plugins.connection.as_ref().filter(|s| s.plugin == id)) {
             (Some(a), _) => Conn::Who(a.clone()),
             (None, Some(s)) => {
-                let (line, qr) = match &s.show {
+                let (line, qr) = match s.show() {
                     Some(Show::Qr(q)) => (ui.t("plugin.conn.qr", &[]), Some(q.clone())),
                     Some(Show::Url(_)) => (ui.t("plugin.conn.url", &[]), None),
                     Some(Show::Code(code)) => (ui.t("plugin.conn.code", &[("code", code)]), None),

@@ -56,7 +56,7 @@ pub struct Control {
     pub component: String,
     /// When it shows: a condition over the context keys, checked when the plugin was scanned
     /// (`shows` reads it).
-    when: Option<String>,
+    pub(crate) when: Option<String>,
     /// The fragment's source, read and checked when the plugin was scanned (parsed again where
     /// it mounts, `sheet`: a parsed sheet stays on the UI thread, the scan need not).
     pub src: String,
@@ -68,6 +68,7 @@ pub struct Control {
 
 impl Control {
     /// Whether it shows where the context keys read as `get` says (always, without a `when`).
+    #[cfg(test)]
     pub fn shows(&self, get: &dyn Fn(&str) -> Option<Val>) -> bool {
         self.when.as_deref().is_none_or(|w| Cond::parse(w).is_ok_and(|c| c.eval(get)))
     }

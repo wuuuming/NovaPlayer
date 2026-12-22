@@ -23,7 +23,7 @@ pub(crate) fn open_words_menu(v: &mut Views, ui: &mut Ui, x: i32, y: i32) {
 /// has. Pressed again, it goes.
 pub(crate) fn open_copy_pick(v: &mut Views, ui: &mut Ui) {
     let (Some(row), true) = (v.doc.get("wm-copy.item"), is_open(v, |k| *k == Kind::Words)) else { return };
-    let again = v.menus.copying;
+    let again = matches!(v.menus.side_open, Some(SideKind::Copy));
     close_plugin_flyout(v, ui);
     ui.tree.set_lit(row, !again);
     if again {
@@ -33,7 +33,7 @@ pub(crate) fn open_copy_pick(v: &mut Views, ui: &mut Ui) {
     let host = v.id("plugin-flyout");
     let panel = v.menus.side.reset(ui, host);
     v.doc.prune(ui);
-    v.menus.copying = true;
+    v.menus.side_open = Some(SideKind::Copy);
     let rows = [
         ("menu.copy.title", CopyWhat::Title, !t.title.is_empty(), "cp-title"),
         ("menu.copy.artist", CopyWhat::Artist, !t.artist.is_empty(), "cp-artist"),

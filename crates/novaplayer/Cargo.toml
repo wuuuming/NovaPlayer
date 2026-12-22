@@ -1,6 +1,6 @@
 [package]
 name = "novaplayer"
-version = "0.0.17"
+version = "0.0.18"
 license = "MIT OR Apache-2.0"
 edition = "2021"
 
@@ -15,14 +15,14 @@ count-allocs = []
 test-support = []
 
 [dependencies]
-novaui = { git = "https://github.com/wuuuming/NovaUI.git", rev = "1d62de1a783fb7fb985e8d02c52984f7e445b2de" }
+novaui = { git = "https://github.com/wuuuming/NovaUI.git", rev = "dc0c16812630475f10ff5bd6485818da6c62ab3d" }
 sha2 = "=0.11.0"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 # Deflate for the online-metadata cache (already in the build through png).
 miniz_oxide = "=0.8.9"
 
 novaplayer-plugin-protocol = { path = "../plugin-protocol" }
-player-core = { git = "https://github.com/wuuuming/Player-Core.git", rev = "dbbe0ac9594801e43fcd83803b839e2b907cd73f" }
+player-core = { git = "https://github.com/wuuuming/Player-Core.git", rev = "787cd05f7a7dfd55a0ed33dad9e360081e13d64a" }
 
 [target.'cfg(windows)'.dependencies]
 # A plugin's cover fetched over http(s) (the plugin kit's version): Windows' own TLS (SChannel)
@@ -40,13 +40,13 @@ secret-service = { version = "=5.1.0", features = ["rt-async-io-crypto-rust"] }
 # Checks the fonts the build script downloads.
 sha2 = "0.10"
 # The image effects' GPU programs compiled at build time (NovaUI's).
-novaui-shaders = { git = "https://github.com/wuuuming/NovaUI.git", rev = "1d62de1a783fb7fb985e8d02c52984f7e445b2de" }
+novaui-shaders = { git = "https://github.com/wuuuming/NovaUI.git", rev = "dc0c16812630475f10ff5bd6485818da6c62ab3d" }
 
 [dev-dependencies]
 # Headless drivers (screenshots, increment audits) draw through `novaui::backend`.
-novaui = { git = "https://github.com/wuuuming/NovaUI.git", rev = "1d62de1a783fb7fb985e8d02c52984f7e445b2de", features = ["backend"] }
+novaui = { git = "https://github.com/wuuuming/NovaUI.git", rev = "dc0c16812630475f10ff5bd6485818da6c62ab3d", features = ["backend"] }
 # Tests play on player-core's null output (no device).
-player-core = { git = "https://github.com/wuuuming/Player-Core.git", rev = "dbbe0ac9594801e43fcd83803b839e2b907cd73f", features = ["test-support"] }
+player-core = { git = "https://github.com/wuuuming/Player-Core.git", rev = "787cd05f7a7dfd55a0ed33dad9e360081e13d64a", features = ["test-support"] }
 
 [lints]
 workspace = true

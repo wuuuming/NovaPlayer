@@ -80,26 +80,27 @@ impl SidePanel {
     pub fn set_layers_off(&mut self, off: &std::collections::BTreeSet<String>) {
         for (i, id) in library::LAYER_ORDER.iter().enumerate() {
             let on = !off.contains(*id);
-            if self.layer_on[i] != on {
-                self.layer_on[i] = on;
-                self.layer_kick[i] = true;
+            if self.lyrics.layer_on[i] != on {
+                self.lyrics.layer_on[i] = on;
+                self.lyrics.layer_kick[i] = true;
             }
         }
     }
 
     /// The lyrics page's layer buttons: shown on the lyrics page for the layers its lyrics carry,
     /// lit while the layer is on.
-    pub(super) fn present_layer_buttons(&self, ui: &mut Ui, doc: &mut Doc) {
+    pub(super) fn present_layer_buttons(&mut self, ui: &mut Ui, doc: &mut Doc) {
+        let ids = self.ensure_ids(ui, doc);
         let page = self.shown.shows(Page::Lyrics);
-        let carried = self.lyrics.as_ref().map(Lyrics::layer_ids).unwrap_or_default();
+        let carried = self.lyrics.lyrics.as_ref().map(Lyrics::layer_ids).unwrap_or_default();
         for (i, id) in library::LAYER_ORDER.into_iter().enumerate() {
-            let b = doc.id(&format!("layer-{id}"));
+            let b = ids.layers[i];
             let show = page && carried.contains(&id);
             let display = if show { Display::Flex } else { Display::None };
             if ui.tree.el(b).layout().display != display {
                 ui.tree.set_layout(b, |l| l.display = display);
             }
-            let on = self.layer_on[i];
+            let on = self.lyrics.layer_on[i];
             if ui.tree.el(b).lit() != on {
                 ui.tree.set_lit(b, on);
             }
@@ -112,28 +113,29 @@ impl SidePanel {
     /// opening once `LAYER_INK_FROM` of it is there.
     pub(super) fn fold_layers(&mut self, ui: &mut Ui) {
         let now = ui.now();
-        if self.layer_kick.iter().any(|k| *k) {
+        if self.lyrics.layer_kick.iter().any(|k| *k) {
             // The ripple starts at the group at the side panel's focus (where the reader is).
-            let at = self.lyric_scroll + self.browse;
-            let focus = self.anchors.iter().rposition(|&a| a <= at + 0.5).or(self.sung).unwrap_or(0);
-            for (i, g) in self.groups.iter_mut().enumerate() {
+            let at = self.lyrics.scroll + self.lyrics.browse;
+            let focus = self.lyrics.anchors.iter().rposition(|&a| a <= at + 0.5).or(self.lyrics.sung).unwrap_or(0);
+            for (i, g) in self.lyrics.groups.iter_mut().enumerate() {
                 let wait = (i.abs_diff(focus) as f32 * LAYER_RIPPLE).min(LAYER_RIPPLE_MAX);
-                for l in g.layers.iter_mut().filter(|l| self.layer_kick[l.kind]) {
+                for l in g.layers.iter_mut().filter(|l| self.lyrics.layer_kick[l.kind]) {
                     // A line already on its way turns at once; one at rest takes its turn.
                     l.wait = if l.v == 0.0 { wait } else { 0.0 };
                 }
             }
-            self.layer_kick = Default::default();
-            if self.layers_placed {
-                self.layers_placed = false;
-                self.layer_clock = now;
+            self.lyrics.layer_kick = Default::default();
+            if self.lyrics.layers_placed {
+                self.lyrics.layers_placed = false;
+                self.lyrics.layer_clock = now;
             }
         }
-        if self.layers_placed {
+        if self.lyrics.layers_placed {
             return;
         }
-        let dt = (now - self.layer_clock).clamp(0.0, 0.05) as f32;
-        self.layer_clock = now;
+        self.lyrics.layout_dirty = true;
+        let dt = (now - self.lyrics.layer_clock).clamp(0.0, 0.05) as f32;
+        self.lyrics.layer_clock = now;
         let mut moving = false;
         // The fold moves by whole pixels from rest: the side panel's column moves as a group in
         // whole pixels while the groups in it round where they stand, so a fraction left in the
@@ -151,25 +153,40 @@ impl SidePanel {
                 snap(full * a)
             }
         };
-        for g in &mut self.groups {
+        let scroll = self.lyrics.scroll + self.lyrics.browse;
+        let view_h = self.shell.rect.map_or(600.0, |r| r.3).max(200.0);
+        let focus = view_h * LYRIC_FOCUS;
+        let (vis_lo, vis_hi) = (-view_h, view_h * 2.0);
+        for (gi, g) in self.lyrics.groups.iter_mut().enumerate() {
+            let off_viewport = self.lyrics.anchors.get(gi).is_some_and(|&a| {
+                let top = focus + a - scroll;
+                let gh = self.lyrics.heights.get(gi).copied().unwrap_or(0.0);
+                top + gh < vis_lo || top > vis_hi
+            });
             let gap = ui.tree.el(g.root).layout().gap;
             for l in &mut g.layers {
-                let to = if self.layer_on[l.kind] { 1.0 } else { 0.0 };
-                let mut t = dt;
-                let w = l.wait.min(t);
-                l.wait -= w;
-                t -= w;
-                while t > 0.0 {
-                    let h = t.min(1.0 / 240.0);
-                    l.v += (LAYER_K * (to - l.x) - LAYER_C * l.v) * h;
-                    l.x += l.v * h;
-                    t -= h;
-                }
-                if l.wait <= 0.0 && (to - l.x).abs() < 1e-3 && l.v.abs() < 1e-2 {
+                let to = if self.lyrics.layer_on[l.kind] { 1.0 } else { 0.0 };
+                if off_viewport {
                     l.x = to;
                     l.v = 0.0;
+                    l.wait = 0.0;
                 } else {
-                    moving = true;
+                    let mut t = dt;
+                    let w = l.wait.min(t);
+                    l.wait -= w;
+                    t -= w;
+                    while t > 0.0 {
+                        let h = t.min(1.0 / 240.0);
+                        l.v += (LAYER_K * (to - l.x) - LAYER_C * l.v) * h;
+                        l.x += l.v * h;
+                        t -= h;
+                    }
+                    if l.wait <= 0.0 && (to - l.x).abs() < 1e-3 && l.v.abs() < 1e-2 {
+                        l.x = to;
+                        l.v = 0.0;
+                    } else {
+                        moving = true;
+                    }
                 }
                 let a = l.x.clamp(0.0, 1.0);
                 let measured = ui.tree.size(l.line).1;
@@ -199,7 +216,7 @@ impl SidePanel {
                 ui.tree.set_opacity(l.wrap, ink);
             }
         }
-        self.layers_placed = !moving;
+        self.lyrics.layers_placed = !moving;
         if moving {
             self.clock.frame();
         }
@@ -207,28 +224,29 @@ impl SidePanel {
 
     /// The lyrics page shows `l`: its state now, its elements at the next present.
     pub fn set_lyrics(&mut self, l: Option<Lyrics>) {
-        self.lyrics = l;
-        self.lyric_key = (0, 0);
-        self.sung = None;
-        self.leaving = None;
-        self.lyric_started = false;
-        self.lyric_active = false;
-        self.browse_scroll.let_go();
-        self.browse = 0.0;
-        self.browse_scroll.jump(0.0);
+        self.lyrics.lyrics = l;
+        self.lyrics.style_key = (0, 0);
+        self.lyrics.sung = None;
+        self.lyrics.leaving = None;
+        self.lyrics.started = false;
+        self.lyrics.active = false;
+        self.lyrics.browse_scroll.let_go();
+        self.lyrics.browse = 0.0;
+        self.lyrics.browse_scroll.jump(0.0);
         // A song without lyrics (or whose lyrics are still on their way: a song's face lands
         // first without them) shows the queue; the lyrics page comes back when lyrics come,
         // unless another page was chosen meanwhile.
-        if self.lyrics.is_none() && self.shown.page == Page::Lyrics {
+        if self.lyrics.lyrics.is_none() && self.shown.page == Page::Lyrics {
             self.shown.edit().page = Page::Queue;
-            self.lyrics_wanted = true;
-            self.relayout = true;
-        } else if self.lyrics.is_some() && std::mem::take(&mut self.lyrics_wanted) && self.shown.page == Page::Queue {
+            self.shell.lyrics_wanted = true;
+        } else if self.lyrics.lyrics.is_some()
+            && std::mem::take(&mut self.shell.lyrics_wanted)
+            && self.shown.page == Page::Queue
+        {
             self.shown.edit().page = Page::Lyrics;
-            self.turn_key = None;
-            self.relayout = true;
+            self.shell.turn_key = None;
         }
-        self.lyrics_stale = true;
+        self.lyrics.stale = true;
     }
 
     /// Draws the lines with the style `src` (a `.nui` the style profile admits; `None`: the
@@ -237,10 +255,10 @@ impl SidePanel {
     pub fn set_lyric_style(&mut self, src: Option<String>) -> bool {
         let ok = src.as_deref().is_none_or(|s| parse_style(s).is_ok());
         let src = src.filter(|_| ok);
-        if src != self.lyric_style_src {
-            self.lyric_style_src = src;
-            self.restyle = true;
-            self.lyrics_stale = true;
+        if src != self.lyrics.style_src {
+            self.lyrics.style_src = src;
+            self.lyrics.restyle = true;
+            self.lyrics.stale = true;
         }
         ok
     }
@@ -250,33 +268,34 @@ impl SidePanel {
     /// that opened it), and its old groups stay out of sight until then.
     pub(super) fn present_lyrics(&mut self, ui: &mut Ui, doc: &mut Doc) {
         let up = self.shown.shows(Page::Lyrics);
-        if !up || !std::mem::take(&mut self.lyrics_stale) {
+        if !up || !std::mem::take(&mut self.lyrics.stale) {
             return;
         }
         let col = doc.id("lyrics");
         doc.clear(ui, col);
         doc.forget_scope("ly");
-        if std::mem::take(&mut self.restyle) {
-            if let Some(a) = self.lyric_style.take() {
+        if std::mem::take(&mut self.lyrics.restyle) {
+            if let Some(a) = self.lyrics.style.take() {
                 doc.drop_adopted(&a);
             }
         }
-        self.groups.clear();
+        self.lyrics.groups.clear();
         // New lines take the player's typography in this turn's tick.
-        self.lyric_key = (0, 0);
-        self.layers_placed = false;
-        let Some(ly) = &self.lyrics else { return };
-        let style = match &self.lyric_style {
+        self.lyrics.style_key = (0, 0);
+        self.lyrics.layout_dirty = true;
+        self.lyrics.layers_placed = false;
+        let Some(ly) = &self.lyrics.lyrics else { return };
+        let style = match &self.lyrics.style {
             Some(style) => style.clone(),
             None => {
                 // The chosen style, else (none chosen, or it no longer reads) the built-in one.
-                let chosen = self.lyric_style_src.as_deref().and_then(|s| parse_style(s).ok());
+                let chosen = self.lyrics.style_src.as_deref().and_then(|s| parse_style(s).ok());
                 let sheet = chosen
                     .unwrap_or_else(|| parse_style(BUILTIN_STYLE).unwrap_or_else(|e| panic!("lyric-style.nui: {e}")));
                 let style = doc.adopt(&sheet, &[], "lyric.");
-                self.lyric_style = Some(style.clone());
+                self.lyrics.style = Some(style.clone());
                 // A style that never reads `time` asks for no frames of its own.
-                self.lyric_timed = sheet.reads().iter().any(|b| b == "time");
+                self.lyrics.timed = sheet.reads().iter().any(|b| b == "time");
                 style
             }
         };
@@ -287,16 +306,16 @@ impl SidePanel {
             ui.tree.set_tag(root, gi as u64);
             // The group's contract values exist before its lines read them.
             let scope = format!("ly/{gi}");
-            let keys = STYLE_KEYS.map(|k| format!("{scope}/{k}"));
-            for (k, v) in keys.iter().zip(STYLE_REST) {
-                doc.set(ui, k, v);
+            let keys = STYLE_KEYS.map(|k| doc.bind_handle(&format!("{scope}/{k}")));
+            for (&k, v) in keys.iter().zip(STYLE_REST) {
+                doc.set_id(ui, k, v);
             }
             let timing = g.timing(ly.groups.get(gi + 1).map(|n| n.at));
             let window =
                 (timing.first().map_or(0.0, |s| s.1) - TIME_BEFORE, timing.last().map_or(0.0, |s| s.2) + TIME_AFTER);
             let flat = timing.iter().flat_map(|&(c, a, b)| [Val::Num(c as f32), Val::Num(a), Val::Num(b)]);
             doc.set(ui, &format!("{scope}/timing"), Val::List(flat.collect()));
-            doc.set(ui, &keys[5], window.0);
+            doc.set_id(ui, keys[5], window.0);
             let mut lines = Vec::with_capacity(g.lines.len().max(1));
             let texts: Vec<&str> =
                 if g.lines.is_empty() { vec![" "] } else { g.lines.iter().map(String::as_str).collect() };
@@ -323,14 +342,14 @@ impl SidePanel {
                             l.width = Len::Pct(100.0);
                             l.shrink = 0.0;
                         });
-                        let x = if self.layer_on[li] { 1.0 } else { 0.0 };
+                        let x = if self.lyrics.layer_on[li] { 1.0 } else { 0.0 };
                         layers.push(LayerEl { kind: li, wrap, line: l, x, v: 0.0, wait: 0.0, full: 0.0 });
                     }
                     Err(e) => eprintln!("lyric style: LyricReading: {e}"),
                 }
             }
             let far = duet && g.voice >= 2;
-            self.groups.push(GroupEl { root, lines, keys, words: !g.words.is_empty(), window, layers, far });
+            self.lyrics.groups.push(GroupEl { root, lines, keys, words: !g.words.is_empty(), window, layers, far });
         }
     }
 
@@ -342,14 +361,15 @@ impl SidePanel {
         let (rsize, rline) = (doc.num("lyric_reading"), doc.num("lyric_reading_line"));
         // A duet's voices stand apart, the first at the near side and the next at the far one,
         // in one column too (centred, they could not be told apart).
-        let duet = self.groups.iter().any(|g| g.far);
+        let duet = self.lyrics.groups.iter().any(|g| g.far);
         let base = if single && !duet { Align::Center } else { Align::Start };
         let key = (i32::from(single) + 2, (size * 16.0) as i32);
-        if key == self.lyric_key {
+        if key == self.lyrics.style_key {
             return;
         }
-        self.lyric_key = key;
-        for g in &self.groups {
+        self.lyrics.style_key = key;
+        self.lyrics.layout_dirty = true;
+        for g in &self.lyrics.groups {
             let align = if g.far { Align::End } else { base };
             let layer_lines = g.layers.iter().map(|l| l.line);
             for (j, l) in g.lines.iter().copied().chain(layer_lines).enumerate() {
@@ -365,24 +385,30 @@ impl SidePanel {
         }
     }
 
-    pub(super) fn lyric_layout(&mut self, ui: &Ui) {
-        self.heights = self.groups.iter().map(|g| ui.tree.size(g.root).1).collect();
+    pub(super) fn lyric_layout(&mut self, ui: &Ui, w: f32) {
+        let dirty = std::mem::take(&mut self.lyrics.layout_dirty)
+            || !self.lyrics.layers_placed
+            || (w - self.lyrics.pane_w).abs() > 0.5
+            || self.lyrics.heights.len() != self.lyrics.groups.len();
+        if !dirty {
+            return;
+        }
+        self.lyrics.pane_w = w;
+        self.lyrics.heights.clear();
+        self.lyrics.heights.extend(self.lyrics.groups.iter().map(|g| ui.tree.size(g.root).1));
+        self.lyrics.anchors.clear();
         let mut top = 0.0;
-        self.anchors = self
-            .heights
-            .iter()
-            .map(|h| {
-                let a = top;
-                top += h;
-                a
-            })
-            .collect();
+        self.lyrics.anchors.extend(self.lyrics.heights.iter().map(|h| {
+            let a = top;
+            top += h;
+            a
+        }));
     }
 
     /// How far the lyrics are browsed from the sung line: back to the first line, on to the last.
     pub(super) fn browse_reach(&self) -> (f32, f32) {
-        let last = self.anchors.last().copied().unwrap_or(0.0);
-        (-self.lyric_scroll, last - self.lyric_scroll)
+        let last = self.lyrics.anchors.last().copied().unwrap_or(0.0);
+        (-self.lyrics.scroll, last - self.lyrics.scroll)
     }
 
     /// A wheel or a finger over the lyrics, or a hand on their rail: they are browsed
@@ -394,23 +420,23 @@ impl SidePanel {
             return false;
         }
         let now = ui.now();
-        self.browse_scroll.event(ui, pane, rail, self.browse_reach(), ev);
+        self.lyrics.browse_scroll.event(ui, pane, rail, self.browse_reach(), ev);
         // A flung page is still being browsed while it runs on.
-        let flung = if matches!(ev, Event::Scroll { .. }) { self.browse_scroll.left(now) } else { 0.0 };
-        self.browse_until = now + flung + BROWSE_SECS;
+        let flung = if matches!(ev, Event::Scroll { .. }) { self.lyrics.browse_scroll.left(now) } else { 0.0 };
+        self.lyrics.browse_until = now + flung + BROWSE_SECS;
         self.clock.frame();
         true
     }
 
     pub fn lyric_at(&self, g: usize) -> Option<Duration> {
-        self.lyrics.as_ref().and_then(|l| l.groups.get(g)).map(|g| g.at)
+        self.lyrics.lyrics.as_ref().and_then(|l| l.groups.get(g)).map(|g| g.at)
     }
 
     /// A line was clicked to seek to it: the lyrics glide from where they stand to it, as a
     /// list glides to the playing song, not jump there (`after_layout`).
     pub fn lyric_pressed(&mut self) {
-        self.seek_glides = true;
-        self.browse_until = 0.0;
+        self.lyrics.seek_glides = true;
+        self.lyrics.browse_until = 0.0;
     }
 }
 

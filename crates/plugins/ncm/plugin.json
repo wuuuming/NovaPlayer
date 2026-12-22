@@ -3,6 +3,7 @@
   "name": "@name",
   "api": 3,
   "exec": "ncm-plugin.exe",
+  "concurrent": true,
   "network": [
     "music.163.com",
     "interface.music.163.com"

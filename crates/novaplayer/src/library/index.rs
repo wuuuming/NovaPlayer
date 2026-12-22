@@ -91,10 +91,13 @@ enum Kept {
     None,
 }
 
+type ReadingState = (Mutex<(u64, std::collections::HashMap<String, u64>)>, Condvar);
+
 struct Index {
     disk: DiskCache,
     /// The albums being read (`album_turn`): another reader of one waits for its picture.
-    reading: (Mutex<std::collections::HashSet<String>>, Condvar),
+    /// Each entry maps an album key to its active reader's token.
+    reading: ReadingState,
     /// Moves with every record forgotten: a read begun before is not kept.
     version: AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
@@ -125,22 +128,101 @@ fn album_key(path: &Path, album: &str) -> Option<String> {
     Some(disk_cache::key(format!("album\n{folder}\n{}", album.to_lowercase()).as_bytes()))
 }
 
+fn write_clean(out: &mut String, t: &str) {
+    if !t.chars().any(char::is_control) {
+        out.push_str(t);
+    } else {
+        for c in t.chars() {
+            out.push(if c.is_control() { ' ' } else { c });
+        }
+    }
+}
+
+fn write_path(out: &mut String, p: &Path) {
+    match p.to_str() {
+        Some(s) => write_clean(out, s),
+        None => write_clean(out, &p.to_string_lossy()),
+    }
+}
+
+fn write_opt(out: &mut String, t: &Option<String>) {
+    if let Some(s) = t.as_deref() {
+        write_clean(out, s);
+    }
+}
+
+fn read_opt(t: &str) -> Option<String> {
+    (!t.is_empty()).then(|| t.to_owned())
+}
+
 fn encode(path: &Path, r: &Record) -> String {
-    let mut song = Song::new(path.to_path_buf());
-    song.probed = true;
-    song.tags = r.tags.clone();
-    let list = store::List {
-        songs: std::sync::Arc::new(vec![std::sync::Arc::new(song)]),
-        order: vec![0],
-        ..Default::default()
-    };
-    format!(
-        "{HEAD}stamp {} {}\npicture {}\n{}",
-        r.stamp.0,
-        r.stamp.1,
-        r.picture.as_deref().unwrap_or("-"),
-        store::encode_list(&list)
-    )
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(256);
+    let _ =
+        write!(out, "{HEAD}stamp {} {}\npicture {}\nitem\t", r.stamp.0, r.stamp.1, r.picture.as_deref().unwrap_or("-"));
+    write_path(&mut out, path);
+    // Empty span start/end fields match the playlist item line layout.
+    out.push_str("\t\t\t");
+    match path.file_stem() {
+        Some(stem) => write_clean(&mut out, &stem.to_string_lossy()),
+        None => write_path(&mut out, path),
+    }
+    let t = &r.tags;
+    out.push('\t');
+    write_opt(&mut out, &t.title);
+    out.push('\t');
+    write_opt(&mut out, &t.artist);
+    out.push('\t');
+    write_opt(&mut out, &t.album);
+    out.push('\t');
+    write_opt(&mut out, &t.album_artist);
+    out.push('\t');
+    if let Some(n) = t.track.as_deref().and_then(|x| x.split('/').next()).and_then(|x| x.trim().parse::<u32>().ok()) {
+        let _ = write!(out, "{n}");
+    }
+    out.push('\t');
+    write_opt(&mut out, &t.genre);
+    out.push('\t');
+    write_opt(&mut out, &t.date);
+    out.push('\t');
+    if let Some(d) = t.duration {
+        let _ = write!(out, "{}", d.as_millis());
+    }
+    out.push_str("\t1\n");
+    out
+}
+
+fn decode_item(line: &str, path: &Path) -> Option<Tags> {
+    let mut f = line.strip_prefix("item\t")?.split('\t');
+    let (item_path, _start, _end, _name, tt, artist, album, aa, track, genre, date, dur) = (
+        f.next()?,
+        f.next()?,
+        f.next()?,
+        f.next()?,
+        f.next()?,
+        f.next()?,
+        f.next()?,
+        f.next()?,
+        f.next()?,
+        f.next()?,
+        f.next()?,
+        f.next()?,
+    );
+    let _probed = f.next()?;
+    if f.next().is_some() || Path::new(item_path) != path {
+        return None;
+    }
+    let duration = if dur.is_empty() { None } else { Some(Duration::from_millis(dur.parse().ok()?)) };
+    Some(Tags {
+        title: read_opt(tt),
+        artist: read_opt(artist),
+        album: read_opt(album),
+        album_artist: read_opt(aa),
+        track: read_opt(track),
+        genre: read_opt(genre),
+        date: read_opt(date),
+        duration,
+    })
 }
 
 fn decode(bytes: &[u8], path: &Path) -> Option<Record> {
@@ -159,6 +241,15 @@ fn decode(bytes: &[u8], path: &Path) -> Option<Record> {
         Some(r) => r.split_once('\n')?.1,
         None => rest,
     };
+    if rest.starts_with("item\t") {
+        let mut item_lines = rest.lines();
+        let line = item_lines.next()?;
+        if item_lines.next().is_some() {
+            return None;
+        }
+        return decode_item(line, path).map(|tags| Record { stamp, tags, picture });
+    }
+    // Backward compatibility with older cached records wrapped in a playlist header.
     let mut list = store::decode_list(rest)?;
     let song = std::sync::Arc::unwrap_or_clone(list.songs_mut().pop()?);
     (song.path == path).then_some(Record { stamp, tags: song.tags, picture })
@@ -242,16 +333,26 @@ impl Index {
     }
 
     /// Album `key`'s turn to be read: while another reader has it, this one waits (at most a
-    /// few seconds: a share that hangs does not hold every row of its album).
-    fn album_turn(&self, key: &str) -> AlbumTurn<'_> {
+    /// few seconds: a share that hangs does not hold every row of its album). On timeout returns
+    /// `None` instead of evicting the current holder's lock.
+    fn album_turn(&self, key: &str) -> Option<AlbumTurn<'_>> {
         let (m, cv) = &self.reading;
         let end = Instant::now() + Duration::from_secs(5);
-        let mut set = m.locked();
-        while set.contains(key) && Instant::now() < end {
-            set = cv.wait_timeout(set, Duration::from_millis(100)).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
+        let mut guard = m.locked();
+        while guard.1.contains_key(key) {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            guard = cv
+                .wait_timeout(guard, left.min(Duration::from_millis(100)))
+                .map(|r| r.0)
+                .unwrap_or_else(|e| e.into_inner().0);
         }
-        set.insert(key.to_owned());
-        AlbumTurn { ix: self, key: key.to_owned() }
+        guard.0 = guard.0.wrapping_add(1).max(1);
+        let token = guard.0;
+        guard.1.insert(key.to_owned(), token);
+        Some(AlbumTurn { ix: self, key: key.to_owned(), token })
     }
 
     fn thumb(&self, id: &str) -> Option<ImageHandle> {
@@ -480,13 +581,17 @@ impl Index {
 struct AlbumTurn<'a> {
     ix: &'a Index,
     key: String,
+    token: u64,
 }
 
 impl Drop for AlbumTurn<'_> {
     fn drop(&mut self) {
         let (m, cv) = &self.ix.reading;
-        m.locked().remove(&self.key);
-        cv.notify_all();
+        let mut guard = m.locked();
+        if guard.1.get(&self.key).copied() == Some(self.token) {
+            guard.1.remove(&self.key);
+            cv.notify_all();
+        }
     }
 }
 
@@ -579,10 +684,10 @@ pub fn known_cover(path: &Path, album: Option<&str>) -> Option<Cover> {
 
 /// The records of `path` forgotten (its file changed: a rescan).
 pub fn invalidate(path: &Path) {
-    index().forget(path);
     if let Some(folder) = path.parent() {
         covers::forget_listing(folder);
     }
+    index().forget(path);
 }
 
 /// The records of `folder`'s songs and albums forgotten (a cover chosen or given back for it).
@@ -751,15 +856,32 @@ mod tests {
             picture: Some("0123456789abcdef0123456789abcdef".into()),
         };
         let text = encode(&path, &r);
+        assert!(text.contains("\nitem\t") && !text.contains("NVPLAYLIST"));
         assert_eq!(decode(text.as_bytes(), &path), Some(r.clone()));
         assert_eq!(decode(text.as_bytes(), Path::new(r"D:\music\Album\02 Other.flac")), None, "another song's");
         assert_eq!(decode(&text.as_bytes()[..text.len() / 2], &path), None, "cut short");
         assert_eq!(decode(text.replace("picture 0123", "picture zz23").as_bytes(), &path), None);
         let none = Record { picture: None, ..r.clone() };
         assert_eq!(decode(encode(&path, &none).as_bytes(), &path), Some(none));
-        // One kept before records lost their line on lyrics still reads.
-        let kept = text.replacen("\nNVPLAYLIST", "\nlyrics 1\nNVPLAYLIST", 1);
-        assert_ne!(kept, text);
+        // Older records wrapped in a playlist header (with or without a lyrics line) still read.
+        let mut song = Song::new(path.clone());
+        song.probed = true;
+        song.tags = r.tags.clone();
+        let legacy_list = store::List {
+            songs: std::sync::Arc::new(vec![std::sync::Arc::new(song)]),
+            order: vec![0],
+            ..Default::default()
+        };
+        let legacy = format!(
+            "{HEAD}stamp {} {}\npicture {}\n{}",
+            r.stamp.0,
+            r.stamp.1,
+            r.picture.as_deref().unwrap_or("-"),
+            store::encode_list(&legacy_list)
+        );
+        assert_eq!(decode(legacy.as_bytes(), &path), Some(r.clone()));
+        let kept = legacy.replacen("\nNVPLAYLIST", "\nlyrics 1\nNVPLAYLIST", 1);
+        assert_ne!(kept, legacy);
         assert_eq!(decode(kept.as_bytes(), &path), Some(r));
     }
 

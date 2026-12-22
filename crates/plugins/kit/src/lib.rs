@@ -10,6 +10,7 @@
 //!   capture (login flows live on cookies);
 //! - [`util`]: base64, hex, URL-encoding, random strings.
 
+pub mod connect;
 pub mod http;
 pub mod json;
 pub mod layers;

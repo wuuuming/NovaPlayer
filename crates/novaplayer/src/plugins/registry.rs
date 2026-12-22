@@ -25,6 +25,8 @@ pub struct Provides {
     pub metadata: bool,
     /// Small covers for many of its songs at once (`thumbs`): a list's thumbnails prefetched.
     pub thumbs: bool,
+    /// Playback lifecycle notifications (`play_event`: start, pause, resume, seek, skip, end).
+    pub play_events: bool,
     /// URI schemes of the songs it resolves (`resolve`): the entries of its M3U8 lists.
     pub schemes: Vec<String>,
     /// Link schemes / hosts it turns into an M3U8 playlist (`playlist`).
@@ -1084,6 +1086,7 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
             .collect(),
         metadata: p.and_then(|p| p.get("metadata")).and_then(json::Value::as_bool).unwrap_or(false),
         thumbs: p.and_then(|p| p.get("thumbs")).and_then(json::Value::as_bool).unwrap_or(false),
+        play_events: p.and_then(|p| p.get("play_events")).and_then(json::Value::as_bool).unwrap_or(false),
         schemes: list(src.and_then(|s| s.get("schemes"))).into_iter().map(|s| s.to_ascii_lowercase()).collect(),
         links: list(src.and_then(|s| s.get("links"))),
         connect,
@@ -1156,6 +1159,7 @@ mod tests {
         assert_eq!(m.name, "示例 插件");
         assert_eq!(m.provides.decode, vec!["xyz", "abc"]);
         assert!(m.provides.metadata);
+        assert!(!m.provides.play_events);
         assert_eq!(m.provides.links, vec!["https"]);
         assert_eq!(m.provides.schemes, vec!["demo"]);
         assert_eq!(m.provides.option, Some(("quality".into(), "音质".into())));

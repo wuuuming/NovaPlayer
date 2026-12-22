@@ -65,6 +65,9 @@ fn handle_event(p: &mut Player, ui: &mut Ui, ev: Event) {
             }
         }
         Event::RightClick { id, x, y } => {
+            if p.side_panel.autoscrolling() {
+                p.side_panel.autoscroll_stop(ui);
+            }
             if id == p.id("order") {
                 // Shuffling: a right press draws a new order (the playing song stays first).
                 if p.playing_queue_mut().reshuffle() {
@@ -99,11 +102,14 @@ fn handle_event(p: &mut Player, ui: &mut Ui, ev: Event) {
                 p.views(|v, m| open_row_menu(v, ui, m, place, x, y));
             }
         }
-        Event::PressOutside { .. } => p.views(|v, _| close_menus(v, ui)),
+        Event::PressOutside { .. } => {
+            p.pending = None;
+            p.views(|v, _| close_menus(v, ui));
+        }
         Event::Wheel { id, dy } => {
             if is_gain(p, id) || id == p.id("vol") {
                 // One notch (48 dips) = 5 %: the volume is reachable at any window size.
-                p.set_volume(p.playback.volume + dy / 48.0 * 0.05);
+                p.set_volume(p.playback.kept_gain.gain.level + dy / 48.0 * 0.05);
                 p.show_vol_tip(ui);
             }
         }
@@ -111,9 +117,8 @@ fn handle_event(p: &mut Player, ui: &mut Ui, ev: Event) {
         Event::Scroll { .. } => {}
         Event::Press { id, x, .. } => {
             if id == p.id("track") && !ui.tree.el(id).disabled() {
-                p.transport.scrub = Some(frac_in(ui, id, x));
+                p.transport.scrub = Some((p.playback.song_version, frac_in(ui, id, x)));
             } else if is_gain(p, id) {
-                p.transport.gain_drag = true;
                 let v = frac_in(ui, id, x);
                 p.set_volume(v);
             } else if let Some(c) = p.views(|v, _| crate::views::settings_page::slide(v, ui, id, x)) {
@@ -132,7 +137,7 @@ fn handle_event(p: &mut Player, ui: &mut Ui, ev: Event) {
             if let Some(place) =
                 row_place(p, ui, id).filter(|_| ui.tree.el(id).action().is_some_and(|a| a.is("row-grip")))
             {
-                let y_list = queue_y(p, ui, y) + p.side_panel.scroll;
+                let y_list = queue_y(p, ui, y) + p.side_panel.scroll_pos();
                 let grab = y_list - place as f32 * p.side_panel.row_h();
                 p.side_panel.drag_start(place, grab);
             }
@@ -142,8 +147,8 @@ fn handle_event(p: &mut Player, ui: &mut Ui, ev: Event) {
             p.side_panel.sweep_to(&p.lists.shown_list, place);
         }
         Event::Drag { id, x, y } => {
-            if id == p.id("track") && p.transport.scrub.is_some() {
-                p.transport.scrub = Some(frac_in(ui, id, x));
+            if id == p.id("track") && p.transport.scrub.is_some_and(|(sv, _)| sv == p.playback.song_version) {
+                p.transport.scrub = Some((p.playback.song_version, frac_in(ui, id, x)));
             } else if is_gain(p, id) {
                 let v = frac_in(ui, id, x);
                 p.set_volume(v);
@@ -162,12 +167,14 @@ fn handle_event(p: &mut Player, ui: &mut Ui, ev: Event) {
         Event::DragEnd { .. } if p.side_panel.select_release(&p.lists.shown_list) => {}
         Event::DragEnd { id, x, y } => {
             if id == p.id("track") {
-                if let (Some(_), Some(d)) = (p.transport.scrub.take(), p.playback.snap.duration) {
-                    let f = frac_in(ui, id, x);
-                    p.seek(d.mul_f32(f));
+                if let (Some((sv, _)), Some(d)) = (p.transport.scrub.take(), p.playback.snap.duration) {
+                    if sv == p.playback.song_version {
+                        let f = frac_in(ui, id, x);
+                        p.seek(d.mul_f32(f));
+                    }
                 }
             } else if is_gain(p, id) {
-                p.transport.gain_drag = false;
+                // Dragged directly into kept_gain.
             } else if p.settings_page.dragging == Some(id) {
                 p.views(|v, m| crate::views::settings_page::slid(v, ui, m));
             } else if p.side_panel.drag.is_some() {
@@ -194,7 +201,6 @@ fn handle_event(p: &mut Player, ui: &mut Ui, ev: Event) {
             p.side_panel.end_drag();
             drag_end(p, ui);
             p.transport.scrub = None;
-            p.transport.gain_drag = false;
             p.views(|v, m| crate::views::settings_page::slid(v, ui, m));
         }
         Event::Key { vk, mods } => key(p, ui, vk, mods),
@@ -267,7 +273,9 @@ fn handle_event(p: &mut Player, ui: &mut Ui, ev: Event) {
         // WinUI dismisses light-dismiss flyouts when the window changes size: their anchor moved.
         Event::Resized => p.views(|v, _| close_menus(v, ui)),
         Event::Hover { id, .. } | Event::Pressed { id, .. } => {
-            p.views(|v, _| crate::views::settings_page::switch_felt(v, ui, id))
+            if p.settings_page.open {
+                p.views(|v, _| crate::views::settings_page::switch_felt(v, ui, id));
+            }
         }
         // The keyboard or a screen reader set a slider: the song's position (s), the volume (%),
         // an effect's parameter.
@@ -336,18 +344,28 @@ pub(crate) fn key(p: &mut Player, ui: &mut Ui, vk: u32, mods: Mods) {
             _ => {}
         }
         if vk == ESCAPE {
-            // The plugin panel goes first; the flyout under it on the next press.
-            if p.menus.plugin.is_some() || p.menus.pick.is_some() {
+            // The side flyout goes first; the flyout under it on the next press.
+            if p.menus.side_open.is_some() {
                 p.views(|v, _| close_plugin_flyout(v, ui));
             } else {
+                p.pending = None;
                 p.views(|v, _| close_menus(v, ui));
             }
+        }
+        return;
+    }
+    if p.import.pick.is_some() {
+        if vk == ESCAPE {
+            p.views(|v, _| crate::views::import_dialog::close_import_dialog(v, ui));
         }
         return;
     }
     // Multi-select (outside a text field, whose Ctrl+A is its own): Shift+Ctrl+A turns it on or
     // off, Ctrl+A while it is on chooses every row shown (again, none).
     if vk == novaui::input::key::letter('A') && mods.ctrl && !mods.alt && ui.focused_field().is_none() {
+        if p.settings_page.open {
+            return;
+        }
         if mods.shift {
             run(p, ui, Command::Select);
         } else if p.side_panel.selecting() {
@@ -364,6 +382,18 @@ pub(crate) fn key(p: &mut Player, ui: &mut Ui, vk: u32, mods: Mods) {
         let typed = action.and_then(|a| Command::of(&a, || None)).filter(|_| matches!(vk, UP | DOWN));
         if let Some(Command::DropTyped(key)) = typed {
             p.views(|v, m| crate::views::menus::dropdown::open(v, ui, m, &key, ""));
+        }
+        return;
+    }
+    // While the settings page covers the face, keys must not reach the queue or side panel underneath.
+    if p.settings_page.open {
+        match vk {
+            ESCAPE if ui.focused_field().is_none() => {
+                p.views(|v, _| close_menus(v, ui));
+                p.settings_page.show(ui, &mut p.doc, false);
+            }
+            BROWSER_BACK => p.views(|v, md| crate::views::settings_page::up(v, ui, md)),
+            _ => {}
         }
         return;
     }
@@ -403,7 +433,10 @@ pub(crate) fn key(p: &mut Player, ui: &mut Ui, vk: u32, mods: Mods) {
 fn form_plugin(p: &Player, ui: &Ui, id: Id) -> Option<String> {
     let flyout = p.id("plugin-flyout");
     if ui.tree.ancestors(id).any(|a| a == flyout) {
-        return p.menus.plugin.clone();
+        return match &p.menus.side_open {
+            Some(crate::views::menus::SideKind::Plugin(id)) => Some(id.clone()),
+            _ => None,
+        };
     }
     match &p.settings_page.level {
         crate::views::settings_page::Level::Plugin(x) => Some(x.clone()),

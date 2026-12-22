@@ -15,20 +15,21 @@
 use crate::sync::Locked;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const COVER_SIDE: u32 = 1040;
+const MAX_LISTINGS: usize = 512;
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Listing {
     images: Vec<PathBuf>,
     named: Option<PathBuf>,
     art_folders: Vec<PathBuf>,
     /// Every file's size and time (seconds), by its lowercased name.
-    stamps: std::sync::Arc<HashMap<String, (u64, u64)>>,
+    stamps: HashMap<String, (u64, u64)>,
 }
 
-static LISTED: OnceLock<Mutex<HashMap<PathBuf, Listing>>> = OnceLock::new();
+static LISTED: OnceLock<Mutex<HashMap<PathBuf, Arc<Listing>>>> = OnceLock::new();
 static CHOSEN: OnceLock<Chosen> = OnceLock::new();
 
 /// The files a cover can be: pictures by their extension.
@@ -53,10 +54,10 @@ pub fn cover_rank(p: &Path) -> Option<usize> {
     ["front", "cover", "folder", "jacket"].iter().position(|n| stem.contains(n))
 }
 
-fn list(folder: &Path) -> Listing {
+fn list(folder: &Path) -> Arc<Listing> {
     let m = LISTED.get_or_init(Default::default);
     if let Some(l) = m.locked().get(folder) {
-        return l.clone();
+        return Arc::clone(l);
     }
     let (mut images, mut folders, mut stamps) = (Vec::new(), Vec::new(), HashMap::new());
     if let Ok(rd) = std::fs::read_dir(folder) {
@@ -78,14 +79,19 @@ fn list(folder: &Path) -> Listing {
                 }
             }
         }
+        images.sort_by(|a, b| crate::library::by_name(a, b));
+        folders.sort_by(|a, b| crate::library::by_name(a, b));
+        let named =
+            images.iter().filter_map(|p| cover_rank(p).map(|r| (r, p))).min_by_key(|(r, _)| *r).map(|(_, p)| p.clone());
+        let l = Arc::new(Listing { images, named, art_folders: folders, stamps });
+        let mut map = m.locked();
+        if map.len() >= MAX_LISTINGS && !map.contains_key(folder) {
+            map.clear();
+        }
+        map.insert(folder.to_owned(), Arc::clone(&l));
+        return l;
     }
-    images.sort_by(|a, b| crate::library::by_name(a, b));
-    folders.sort_by(|a, b| crate::library::by_name(a, b));
-    let named =
-        images.iter().filter_map(|p| cover_rank(p).map(|r| (r, p))).min_by_key(|(r, _)| *r).map(|(_, p)| p.clone());
-    let l = Listing { images, named, art_folders: folders, stamps: std::sync::Arc::new(stamps) };
-    m.locked().insert(folder.to_owned(), l.clone());
-    l
+    Arc::new(Listing { images, named: None, art_folders: folders, stamps })
 }
 
 /// The folder image for `song`, if any.
@@ -94,15 +100,16 @@ pub fn folder_image(song: &Path) -> Option<PathBuf> {
     let own = song.file_stem()?.to_string_lossy().to_lowercase();
     let beside = list(folder)
         .images
-        .into_iter()
-        .find(|i| i.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase() == own));
+        .iter()
+        .find(|i| i.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase() == own))
+        .cloned();
     beside.or_else(|| {
         std::iter::once(folder).chain(folder.parent()).find_map(|place| {
             let l = list(place);
-            l.named.or_else(|| {
+            l.named.clone().or_else(|| {
                 l.art_folders.iter().find_map(|a| {
                     let al = list(a);
-                    al.named.or_else(|| al.images.first().cloned())
+                    al.named.clone().or_else(|| al.images.first().cloned())
                 })
             })
         })
@@ -159,6 +166,7 @@ pub fn folder_changed(song: &Path) {
 pub struct Chosen {
     folder: Option<PathBuf>,
     entries: Mutex<HashMap<PathBuf, String>>,
+    write_lock: Mutex<()>,
 }
 
 pub fn chosen() -> &'static Chosen {
@@ -205,7 +213,7 @@ impl Chosen {
                 }
             }
         }
-        Chosen { folder, entries: Mutex::new(entries) }
+        Chosen { folder, entries: Mutex::new(entries), write_lock: Mutex::new(()) }
     }
 
     pub fn has(&self, song: &Path) -> bool {
@@ -252,14 +260,17 @@ impl Chosen {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
         let name = format!("{:016x}-{:016x}.jpg", h.finish(), stamp);
         crate::files::write_atomic(&root.join(&name), &kept)?;
-        let mut e = self.entries.locked();
-        let mut next = e.clone();
-        let old = next.insert(k, name.clone());
-        if let Err(err) = self.write_index(&root, &next) {
-            let _ = std::fs::remove_file(root.join(name));
-            return Err(err);
-        }
-        *e = next;
+        let old = {
+            let _w = self.write_lock.locked();
+            let mut next = self.entries.locked().clone();
+            let old = next.insert(k, name.clone());
+            if let Err(err) = self.write_index(&root, &next) {
+                let _ = std::fs::remove_file(root.join(name));
+                return Err(err);
+            }
+            *self.entries.locked() = next;
+            old
+        };
         if let Some(o) = old {
             let _ = std::fs::remove_file(root.join(o));
         }
@@ -269,11 +280,17 @@ impl Chosen {
     pub fn remove(&self, song: &Path) -> std::io::Result<()> {
         let Some(k) = folder_key(song) else { return Ok(()) };
         let Some(root) = self.folder.clone() else { return Ok(()) };
-        let mut e = self.entries.locked();
-        let mut next = e.clone();
-        if let Some(o) = next.remove(&k) {
-            self.write_index(&root, &next)?;
-            *e = next;
+        let old = {
+            let _w = self.write_lock.locked();
+            let mut next = self.entries.locked().clone();
+            let old = next.remove(&k);
+            if old.is_some() {
+                self.write_index(&root, &next)?;
+                *self.entries.locked() = next;
+            }
+            old
+        };
+        if let Some(o) = old {
             let _ = std::fs::remove_file(root.join(o));
         }
         Ok(())

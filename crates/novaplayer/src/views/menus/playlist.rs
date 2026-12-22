@@ -5,12 +5,11 @@ use novaui::dsl::Val;
 use novaui::*;
 
 pub fn open_playlist_menu(v: &mut Views, ui: &mut Ui, m: &Models, rename: Option<u32>) {
-    let menu = begin(v, ui, Kind::Playlist);
+    let menu = begin(v, ui, Kind::Playlist { rename_id: None });
     let entries = m.lists.store.entries.clone();
     if entries.is_empty() {
         let _ = item(v, ui, menu, Icon::MusicNote1, &ui.t("lists.none", &[]), "", None, false, "m-none");
     }
-    v.menus.rename_id = None;
     for (k, e) in entries.iter().enumerate() {
         let open = m.lists.shown_list.id == Some(e.id);
         if rename == Some(e.id) {
@@ -21,7 +20,9 @@ pub fn open_playlist_menu(v: &mut Views, ui: &mut Ui, m: &Models, rename: Option
                 let edit = v.doc.id("m-rename.edit");
                 ui.set_edit_text(edit, &e.name);
                 ui.set_focus(Some(edit));
-                v.menus.rename_id = Some(e.id);
+                if let Some(Kind::Playlist { rename_id }) = &mut v.menus.open {
+                    *rename_id = Some(e.id);
+                }
             }
             continue;
         }
@@ -88,7 +89,11 @@ pub(crate) fn show_link(v: &mut Views, ui: &mut Ui, m: &Models, text: Option<&st
 }
 
 pub(crate) fn finish_rename(p: &mut Player, ui: &mut Ui, text: &str) {
-    if let Some(id) = p.menus.rename_id.take() {
+    let id = match &mut p.menus.open {
+        Some(Kind::Playlist { rename_id }) => rename_id.take(),
+        _ => None,
+    };
+    if let Some(id) = id {
         let name = if text.trim().is_empty() { ui.t("list.default", &[]) } else { text.trim().to_string() };
         p.lists.store.rename(id, &name);
         if p.lists.shown_list.id == Some(id) {

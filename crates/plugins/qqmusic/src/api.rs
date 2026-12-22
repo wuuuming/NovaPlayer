@@ -27,12 +27,12 @@ pub struct Song {
 
 pub struct Client {
     pub http: Http,
-    sip: Option<String>,
+    sip: std::sync::Mutex<Option<String>>,
 }
 
 impl Client {
     pub fn new() -> Self {
-        Client { http: Http::new(std::time::Duration::from_secs(10)), sip: None }
+        Client { http: Http::new(std::time::Duration::from_secs(10)), sip: std::sync::Mutex::new(None) }
     }
 
     /// POST musicu.fcg: {"comm": …, "req_0": {module, method, param}} → req_0.data.
@@ -254,7 +254,7 @@ impl Client {
     /// UrlGetVkey, one call carrying every candidate file name, the first non-empty purl
     /// wins). Encrypted files (.mflac/.mgg/…) are never asked for — the player cannot read
     /// them and the protocol forbids decrypting them.
-    pub fn stream_url(&mut self, mid: &str, media_mid: &str, cred: Option<&Credential>) -> Result<String, String> {
+    pub fn stream_url(&self, mid: &str, media_mid: &str, cred: Option<&Credential>) -> Result<String, String> {
         // Highest first: 臻品母带, 臻品音质 2.0, SQ FLAC, then OGG/MP3/AAC descents.
         const QUALITY: [(&str, &str); 9] = [
             ("AI00", ".flac"),
@@ -291,6 +291,7 @@ impl Client {
         let purl =
             infos.and_then(|a| a.iter().find_map(|i| i.get("purl").and_then(Value::as_str).filter(|p| !p.is_empty())));
         let Some(purl) = purl else {
+            self.clear_sip();
             return Err(kit::pipe::tr(
                 "该歌曲暂时无法播放（可能需要会员或已下架）",
                 "This song can't play now (it may need a membership or was taken down)",
@@ -300,10 +301,14 @@ impl Client {
         Ok(format!("{}{}", self.sip(cred)?, purl))
     }
 
+    pub fn clear_sip(&self) {
+        *self.sip.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// The stream CDN root (music.audioCdnDispatch.cdnDispatch), cached for the process.
-    fn sip(&mut self, cred: Option<&Credential>) -> Result<String, String> {
-        if let Some(s) = &self.sip {
-            return Ok(s.clone());
+    fn sip(&self, cred: Option<&Credential>) -> Result<String, String> {
+        if let Some(s) = self.sip.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Ok(s);
         }
         let data = self.musicu(
             "music.audioCdnDispatch.cdnDispatch",
@@ -325,7 +330,7 @@ impl Client {
             .filter(|s| !s.is_empty())
             .unwrap_or("https://isure.stream.qqmusic.qq.com/")
             .to_owned();
-        self.sip = Some(sip.clone());
+        *self.sip.lock().unwrap_or_else(|e| e.into_inner()) = Some(sip.clone());
         Ok(sip)
     }
 

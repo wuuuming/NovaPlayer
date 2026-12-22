@@ -62,7 +62,8 @@ enabled, and a plugin whose files changed since is off again (已更改，需重
       "style":   { "res": "{res} · {option}" }
     },
     "metadata": true,
-    "thumbs":   true
+    "thumbs":   true,
+    "play_events": true
   },
   "contributes": { "controls": [] },
   "strings": {
@@ -88,6 +89,8 @@ enabled, and a plugin whose files changed since is off again (已更改，需重
     - `option`: one choice its songs come in (quality, …); `style.res` is the template of the
       line under the artwork: `{res}` the stream's own resolution, `{option}` the chosen value's name.
   - `metadata`, `thumbs`: it answers those calls.
+  - `play_events`: optional boolean (default `false`). When `true`, the player sends `play_event`
+    notifications for this plugin's songs.
 - `contributes.controls`: buttons it adds to the player's face (`extensions.md` §A).
 - `strings`: the plugin's own texts, a `key → text` table per locale (`zh-CN`, `en`, …; a key
   missing from the player's language is taken from `en`). `name`, `option.name`,
@@ -137,8 +140,12 @@ For files whose extension is in `provides.decode.ext`.
 
 | call   | parameters               | answer                                          |
 |--------|--------------------------|-------------------------------------------------|
-| `open` | `path`                   | `rate`, `channels` (1–8), `frames` (total, or omit if unknown); optional tags: `title`, `artist`, `album`, `album_artist`, `track`, `date`, `genre` |
-| `read` | `path`, `at`, `frames`   | `frames` (how many follow, 0 at the end), then `bytes` of PCM: signed 16-bit little-endian, interleaved |
+| `open` | `path`                   | `rate`, `channels` (1–8), `frames` (total, or omit if unknown); optional `stream_id`; optional tags: `title`, `artist`, `album`, `album_artist`, `track`, `date`, `genre` |
+| `read` | `stream_id` or `path`, `at`, `frames` | `frames` (how many follow, 0 at the end), then `bytes` of PCM: signed 16-bit little-endian, interleaved |
+
+When `open` returns a non-empty `stream_id`, subsequent `read` calls pass `stream_id` instead of
+`path`, and dropping the stream sends a `close` notification carrying `stream_id`. When `stream_id`
+is omitted, `read` falls back to `path` as before.
 
 `read` may be asked for any `at` (a seek is a read elsewhere); NovaPlayer reads ahead in blocks of
 about 100 ms. The PCM is presented to the playback core as an ordinary PCM stream, so resampling,
@@ -199,9 +206,9 @@ ids unique). `provides.source.lists: true` when the connected user's own playlis
   account later (cookies, a JSON of keys). The player keeps it in the system's credential store
   (Windows Credential Manager, the Secret Service on Linux) under `NovaPlayer/<plugin id>`, and
   passes it as `credential`, only to that plugin's calls (`playlist`, `resolve`, `options`,
-  `thumbs`, `command`, `lists`, `play_event`). It is absent when nobody is connected. A
-  plugin may refresh it and keep the newer one in memory, but it never gets a new one back to the
-  vault: a credential must outlive a refresh by itself.
+  `thumbs`, `command`, `lists`, `play_event`). It is absent when nobody is connected. A plugin that
+  refreshes its credential may include `"updated_credential": "<new>"` in any answer; when non-empty
+  and different from the credential sent, NovaPlayer persists it back to the credential store.
 - The user's password never passes through NovaPlayer for `qr` / `url` flows; in a `form` it
   passes once, to the plugin only.
 
@@ -227,7 +234,8 @@ turned into this by its plugin. Lines without word stamps are lit whole, as befo
 
 ## play_event
 
-Sent for songs of the plugin, for services that ask for accurate play reports.
+Sent for songs of plugins that declare `provides.play_events: true`, for services that ask for
+accurate play reports.
 
 | call         | parameters                                  |
 |--------------|---------------------------------------------|

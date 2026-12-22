@@ -36,16 +36,15 @@ pub struct Playback {
     pub duration_hint: Option<std::time::Duration>,
     /// Seeks sent to the engine (see `Snapshot::seeks`).
     pub seeks_sent: u64,
+    /// Play, pause, and seek commands sent to the engine (see `Snapshot::control_seq`).
+    pub control_seq_sent: u64,
     /// The open whose error was already shown.
     pub error_shown: Option<u64>,
     /// Songs given at another value of their plugin's option than the user chose, told once.
     pub fallback: crate::plugins::client::option::Fallback,
-    pub volume: f32,
     pub kept_gain: crate::playback::gain::KeptGain,
     /// The CLAP effects the sound plays through (Settings › Effects).
     pub effects: crate::playback::effects::EffectsModel,
-    /// Set by set_volume; the next update stamps it with the clock and schedules the write.
-    pub gain_touched: bool,
     pub output: crate::playback::output::Output,
     pub output_note: Option<String>,
     /// The engine's `Snapshot::no_device` already told.

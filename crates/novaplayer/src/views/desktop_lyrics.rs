@@ -10,7 +10,7 @@
 use crate::app::{Msg, NowPlayingTrack};
 use crate::library::Lyrics;
 use crate::sync::Locked;
-use novaui::dsl::Doc;
+use novaui::dsl::{BindId, Doc};
 use novaui::platform::{OverlayOptions, Place};
 use novaui::*;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -148,6 +148,34 @@ impl SongClock {
     }
 }
 
+/// Maximum clock drift tolerated before waking the overlay thread during active playback.
+const CLOCK_DRIFT_WAKE: Duration = Duration::from_millis(50);
+
+/// Immutable lyric content shared between the player and overlay threads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LyricsPayload {
+    /// The lyrics with the layers the player knows laid under their lines.
+    pub lyrics: Option<Arc<Lyrics>>,
+    /// Every line of them is stamped word by word (`Lyrics::word_timed`): only then is the sung
+    /// part swept.
+    pub word_timed: bool,
+    /// The face's words, shown while there are no lyrics.
+    pub title: String,
+    pub artist: String,
+    /// The layer shown under the lines (a translation, else a reading) when the lyrics carry
+    /// one and the lyrics page shows it; `None`: the group's own second line, else the next.
+    pub layer: Option<String>,
+}
+
+/// Layered state handed across threads via cheap `Arc` clones and a `Copy` clock.
+#[derive(Clone, Debug, Default)]
+struct WireFeed {
+    payload: Arc<LyricsPayload>,
+    look: Option<Arc<Look>>,
+    clock: SongClock,
+    open: bool,
+}
+
 /// What the overlay shows, handed over whole when any of it changed.
 #[derive(Clone, Debug, Default)]
 pub struct Feed {
@@ -168,6 +196,23 @@ pub struct Feed {
     pub open: bool,
 }
 
+impl From<Feed> for WireFeed {
+    fn from(f: Feed) -> Self {
+        WireFeed {
+            payload: Arc::new(LyricsPayload {
+                lyrics: f.lyrics,
+                word_timed: f.word_timed,
+                title: f.title,
+                artist: f.artist,
+                layer: f.layer,
+            }),
+            look: f.look.map(Arc::new),
+            clock: f.clock,
+            open: f.open,
+        }
+    }
+}
+
 /// What the overlay tells the player.
 pub enum FromOverlay {
     /// A press: the command's text (`Command`).
@@ -178,12 +223,12 @@ pub enum FromOverlay {
 
 /// A running overlay: what it is fed and its waker, once it has made one.
 struct Link {
-    feed: Arc<Mutex<Feed>>,
+    feed: Arc<Mutex<WireFeed>>,
     waker: Arc<OnceLock<Waker>>,
 }
 
 impl Link {
-    fn send(&self, feed: Feed) {
+    fn send(&self, feed: WireFeed) {
         *self.feed.locked() = feed;
         if let Some(w) = self.waker.get() {
             w.wake();
@@ -194,9 +239,13 @@ impl Link {
 /// The player's side.
 pub struct DesktopLyrics {
     link: Option<Link>,
-    sent: Feed,
+    sent: WireFeed,
     /// Revisions of the track and layer selection in the last feed.
     versions: (u64, u64),
+    /// Cached look derived from `SettingsFile::version()`.
+    look_cache: Option<(u64, Arc<Look>)>,
+    /// Cached `#desk` button element id.
+    button_id: Option<Id>,
     to_player: Sender<FromOverlay>,
     pub from_overlay: Receiver<FromOverlay>,
     wake: Waker,
@@ -208,13 +257,53 @@ impl DesktopLyrics {
         let (to_player, from_overlay) = channel();
         DesktopLyrics {
             link: None,
-            sent: Feed::default(),
+            sent: WireFeed::default(),
             versions: (0, 0),
+            look_cache: None,
+            button_id: None,
             to_player,
             from_overlay,
             wake: ui.waker(Msg::DesktopLyrics),
         }
     }
+
+    pub(crate) fn button_id(&mut self, ui: &Ui, doc: &Doc) -> Id {
+        if let Some(id) = self.button_id {
+            if ui.tree.alive(id) {
+                return id;
+            }
+        }
+        let id = doc.id("desk");
+        self.button_id = Some(id);
+        id
+    }
+
+    /// Returns the cached `Arc<Look>`, recomputing only when `settings.version()` moves.
+    pub(crate) fn look_for(&mut self, settings: &crate::app::settings::SettingsFile) -> &Arc<Look> {
+        let v = settings.version();
+        if self.look_cache.as_ref().is_none_or(|(cv, _)| *cv != v) {
+            let look = Arc::new(Look::of(|k| settings.get(k).map(str::to_owned)));
+            self.look_cache = Some((v, look));
+        }
+        let (_, look) =
+            self.look_cache.get_or_insert_with(|| (v, Arc::new(Look::of(|k| settings.get(k).map(str::to_owned)))));
+        look
+    }
+}
+
+/// Returns whether `next` advances normally from `prev` within [`CLOCK_DRIFT_WAKE`].
+fn clock_within_drift(prev: SongClock, next: SongClock) -> bool {
+    if prev == next {
+        return true;
+    }
+    if !(prev.playing && next.playing) {
+        return false;
+    }
+    let (Some(pa), Some(na)) = (prev.at, next.at) else {
+        return false;
+    };
+    let at = pa.max(na);
+    prev.now(at).abs_diff(next.now(at)) < CLOCK_DRIFT_WAKE
 }
 
 /// The kept place (`PLACE`: `x y`), if one is.
@@ -235,26 +324,26 @@ pub(crate) struct FrameIn<'a> {
     pub title: &'a str,
     pub artist: &'a str,
     pub clock: SongClock,
-    pub look: Look,
+    pub look: Arc<Look>,
     pub place: Option<&'a str>,
 }
 
 pub(crate) fn present(d: &mut DesktopLyrics, ui: &mut Ui, button: Id, frame: Option<FrameIn<'_>>) {
     let Some(f) = frame else {
         if let Some(link) = d.link.take() {
-            d.sent = Feed::default();
-            link.send(Feed::default());
+            d.sent = WireFeed::default();
+            d.versions = (0, 0);
+            link.send(WireFeed::default());
             ui.tree.set_lit(button, false);
         }
         return;
     };
     let versions = (f.track.version(), f.layers_off.version());
-    if d.versions == versions
-        && d.sent.title == f.title
-        && d.sent.artist == f.artist
-        && d.sent.clock == f.clock
-        && d.sent.look.as_ref() == Some(&f.look)
-    {
+    let payload_same =
+        d.sent.open && d.versions == versions && d.sent.payload.title == f.title && d.sent.payload.artist == f.artist;
+    let look_same = d.sent.look.as_ref().is_some_and(|l| Arc::ptr_eq(l, &f.look) || **l == *f.look);
+    let clock_same = clock_within_drift(d.sent.clock, f.clock);
+    if payload_same && look_same && clock_same {
         return;
     }
     // Place is an opening input only; while the window is up it owns its position.
@@ -262,23 +351,37 @@ pub(crate) fn present(d: &mut DesktopLyrics, ui: &mut Ui, button: Id, frame: Opt
         ui.tree.set_lit(button, true);
         open(&d.to_player, &d.wake, &f.look, kept_place(f.place))
     });
-    if !d.sent.open || d.versions.0 != versions.0 {
-        d.sent.lyrics =
-            f.track.as_ref().and_then(|t| t.lyrics.clone().map(|l| Arc::new(l.with_layers(&t.layers.layers))));
-        d.sent.word_timed = d.sent.lyrics.as_ref().is_some_and(|l| l.word_timed());
+    if !payload_same {
+        let (lyrics, word_timed) = if !d.sent.open || d.versions.0 != versions.0 {
+            let lyrics =
+                f.track.as_ref().and_then(|t| t.lyrics.clone().map(|l| Arc::new(l.with_layers(&t.layers.layers))));
+            let word_timed = lyrics.as_ref().is_some_and(|l| l.word_timed());
+            (lyrics, word_timed)
+        } else {
+            (d.sent.payload.lyrics.clone(), d.sent.payload.word_timed)
+        };
+        let layer = if !d.sent.open || d.versions != versions {
+            let carried = lyrics.as_ref().map(|l| l.layer_ids()).unwrap_or_default();
+            ["trans", "roma"]
+                .into_iter()
+                .find(|id| carried.contains(id) && !f.layers_off.contains(*id))
+                .map(str::to_owned)
+        } else {
+            d.sent.payload.layer.clone()
+        };
+        d.sent.payload = Arc::new(LyricsPayload {
+            lyrics,
+            word_timed,
+            title: f.title.to_owned(),
+            artist: f.artist.to_owned(),
+            layer,
+        });
     }
-    if !d.sent.open || d.versions != versions {
-        let carried = d.sent.lyrics.as_ref().map(|l| l.layer_ids()).unwrap_or_default();
-        d.sent.layer = ["trans", "roma"]
-            .into_iter()
-            .find(|id| carried.contains(id) && !f.layers_off.contains(*id))
-            .map(str::to_owned);
+    if !look_same {
+        d.sent.look = Some(f.look);
     }
     d.versions = versions;
-    f.title.clone_into(&mut d.sent.title);
-    f.artist.clone_into(&mut d.sent.artist);
     d.sent.clock = f.clock;
-    d.sent.look = Some(f.look);
     d.sent.open = true;
     link.send(d.sent.clone());
 }
@@ -295,7 +398,7 @@ pub(crate) fn song_clock(p: &crate::playback::Playback) -> SongClock {
 
 /// Starts the overlay at `place` (or the default), locked as the look says.
 fn open(to_player: &Sender<FromOverlay>, wake: &Waker, look: &Look, place: Option<Place>) -> Link {
-    let feed = Arc::new(Mutex::new(Feed::default()));
+    let feed = Arc::new(Mutex::new(WireFeed::default()));
     let waker: Arc<OnceLock<Waker>> = Arc::new(OnceLock::new());
     let opts = OverlayOptions {
         title: "NovaPlayer".into(),
@@ -350,20 +453,51 @@ struct Lines {
     second_alpha: f32,
 }
 
+enum LineFade {
+    Idle(Lines),
+    FadingOut { current: Lines, at: f64 },
+}
+
+#[derive(Clone, Copy)]
+struct OverlayIds {
+    content: Id,
+    bar: Id,
+    plate: Id,
+    wash: Id,
+    lines: Id,
+    lock: Id,
+    play: Id,
+}
+
+#[derive(Clone, Copy)]
+struct OverlayBinds {
+    line: BindId,
+    second: BindId,
+    has_second: BindId,
+    second_alpha: BindId,
+    sweep: BindId,
+    size: BindId,
+    colour: BindId,
+    plate: BindId,
+    wash: BindId,
+    stage: BindId,
+}
+
 struct Overlay {
     doc: Doc,
+    ids: Option<OverlayIds>,
+    binds: Option<OverlayBinds>,
     /// Its own waker's registration, held while it runs: the player's copy goes with the
     /// player's link the moment it closes, and the last feed (close) must still arrive.
     fed: Option<Waker>,
-    feed: Arc<Mutex<Feed>>,
+    feed: Arc<Mutex<WireFeed>>,
     /// The feed as last taken.
-    now: Feed,
+    now: WireFeed,
     to_player: Sender<FromOverlay>,
     player: Waker,
     clock: novaui::Clock,
-    /// The lines shown, and those coming in while the old fade out (from when).
-    shown: Option<Lines>,
-    coming: Option<(Lines, f64)>,
+    /// The line crossfade state.
+    fade: Option<LineFade>,
     /// The pointer is over the lines or the bar (`hovered`), over the bar itself (`over_bar`).
     hovered: bool,
     over_bar: bool,
@@ -372,28 +506,54 @@ struct Overlay {
     /// What the window was last told: its click-through, and whether the look and hover stood
     /// so (`look`).
     through: Option<bool>,
-    look: Option<(Look, bool)>,
+    look: Option<(Arc<Look>, bool)>,
 }
 
 impl Overlay {
-    fn new(ui: &mut Ui, feed: Arc<Mutex<Feed>>, to_player: Sender<FromOverlay>, player: Waker) -> Overlay {
+    fn new(ui: &mut Ui, feed: Arc<Mutex<WireFeed>>, to_player: Sender<FromOverlay>, player: Waker) -> Overlay {
         let sheet = novaui::dsl::parse(SHEET).unwrap_or_else(|e| panic!("desktop-lyrics.nui: {e}"));
         Overlay {
             doc: Doc::new(sheet),
+            ids: None,
+            binds: None,
             fed: None,
             feed,
-            now: Feed::default(),
+            now: WireFeed::default(),
             to_player,
             player,
             clock: ui.clock(Tick),
-            shown: None,
-            coming: None,
+            fade: None,
             hovered: false,
             over_bar: false,
             touch_until: 0.0,
             through: None,
             look: None,
         }
+    }
+
+    fn handles(&mut self) -> (OverlayIds, OverlayBinds) {
+        let ids = *self.ids.get_or_insert_with(|| OverlayIds {
+            content: self.doc.id("content"),
+            bar: self.doc.id("bar"),
+            plate: self.doc.id("plate"),
+            wash: self.doc.id("wash"),
+            lines: self.doc.id("lines"),
+            lock: self.doc.id("lock"),
+            play: self.doc.id("play"),
+        });
+        let binds = *self.binds.get_or_insert_with(|| OverlayBinds {
+            line: self.doc.bind_handle("line"),
+            second: self.doc.bind_handle("second"),
+            has_second: self.doc.bind_handle("has-second"),
+            second_alpha: self.doc.bind_handle("second-alpha"),
+            sweep: self.doc.bind_handle("sweep"),
+            size: self.doc.bind_handle("size"),
+            colour: self.doc.bind_handle("colour"),
+            plate: self.doc.bind_handle("plate"),
+            wash: self.doc.bind_handle("wash"),
+            stage: self.doc.bind_handle("stage"),
+        });
+        (ids, binds)
     }
 
     fn tell(&self, c: String) {
@@ -408,38 +568,45 @@ impl Overlay {
             return;
         }
         let Some(look) = self.now.look.clone() else { return };
-        self.apply_look(ui, &look);
+        let (ids, binds) = self.handles();
+        self.apply_look(ui, ids, binds, &look);
         let pos = self.now.clock.now(Instant::now());
-        let (lines, sweep, next) = lines_at(&self.now, pos);
+        let (lines, sweep, next) = lines_at_payload(&self.now.payload, pos);
         let t = ui.now();
         // A change of lines fades the old out, then the new in (each half of the fade).
-        match &self.shown {
+        // Returning to the currently shown line mid-fade restores opacity to 1.0.
+        let lines_el = ids.lines;
+        let half = f64::from(LINE_FADE / 2.0);
+        match self.fade.take() {
             None => self.show_lines(ui, &lines),
-            Some(s) if *s == lines => self.coming = None,
-            Some(_) => {
-                let start = match &self.coming {
-                    Some((_, at)) => *at,
-                    None => {
-                        ui.tree.animate(self.doc.id("lines"), Prop::Opacity, 0.0, LINE_FADE / 2.0, Ease::Linear, t);
-                        t
-                    }
-                };
-                self.coming = Some((lines.clone(), start));
+            Some(LineFade::Idle(current)) if current == lines => {
+                self.fade = Some(LineFade::Idle(current));
+            }
+            Some(LineFade::Idle(current)) => {
+                ui.tree.animate(lines_el, Prop::Opacity, 0.0, LINE_FADE / 2.0, Ease::Linear, t);
+                self.clock.at(t + half);
+                self.fade = Some(LineFade::FadingOut { current, at: t });
+            }
+            Some(LineFade::FadingOut { current, .. }) if current == lines => {
+                ui.tree.animate(lines_el, Prop::Opacity, 1.0, LINE_FADE / 2.0, Ease::Linear, t);
+                self.fade = Some(LineFade::Idle(current));
+            }
+            Some(LineFade::FadingOut { current, at }) => {
+                if t >= at + half {
+                    self.show_lines(ui, &lines);
+                    ui.tree.animate(lines_el, Prop::Opacity, 1.0, LINE_FADE / 2.0, Ease::Linear, t);
+                } else {
+                    self.clock.at(at + half);
+                    self.fade = Some(LineFade::FadingOut { current, at });
+                }
             }
         }
-        if let Some((coming, start)) = self.coming.clone() {
-            let half = f64::from(LINE_FADE / 2.0);
-            if t >= start + half {
-                self.show_lines(ui, &coming);
-                self.coming = None;
-                ui.tree.animate(self.doc.id("lines"), Prop::Opacity, 1.0, LINE_FADE / 2.0, Ease::Linear, t);
-            } else {
-                self.clock.at(start + half);
-            }
-        }
-        let shown_group = self.shown.as_ref().and_then(|s| s.group);
+        let shown_group = match &self.fade {
+            Some(LineFade::Idle(s)) | Some(LineFade::FadingOut { current: s, .. }) => s.group,
+            None => None,
+        };
         let sweep = if shown_group == lines.group { sweep } else { -1.0 };
-        self.doc.set(ui, "sweep", sweep);
+        self.doc.set_id(ui, binds.sweep, sweep);
         // Frames while the line is being sung; then nothing until the next line.
         if self.now.clock.playing {
             if sweep >= 0.0 && sweep < lines.first.chars().count() as f32 {
@@ -449,18 +616,20 @@ impl Overlay {
                 self.clock.at(t + wait + 0.005);
             }
         }
+        self.doc.update(ui);
     }
 
     fn show_lines(&mut self, ui: &mut Ui, l: &Lines) {
-        self.doc.set(ui, "line", l.first.as_str());
-        self.doc.set(ui, "second", l.second.as_str());
-        self.doc.set(ui, "has-second", !l.second.is_empty());
-        self.doc.set(ui, "second-alpha", l.second_alpha);
-        self.shown = Some(l.clone());
+        let (_, binds) = self.handles();
+        self.doc.set_id(ui, binds.line, l.first.as_str());
+        self.doc.set_id(ui, binds.second, l.second.as_str());
+        self.doc.set_id(ui, binds.has_second, !l.second.is_empty());
+        self.doc.set_id(ui, binds.second_alpha, l.second_alpha);
+        self.fade = Some(LineFade::Idle(l.clone()));
     }
 
     /// The look, the click-through and the hover's motion, when they changed.
-    fn apply_look(&mut self, ui: &mut Ui, look: &Look) {
+    fn apply_look(&mut self, ui: &mut Ui, ids: OverlayIds, binds: OverlayBinds, look: &Arc<Look>) {
         // Locked, presses go through to what is under it, but not on the bar under the pointer.
         let through = look.locked && !self.over_bar;
         if self.through != Some(through) {
@@ -471,21 +640,22 @@ impl Overlay {
         if !look.locked && ui.now() < self.touch_until {
             self.clock.at(self.touch_until);
         }
-        if self.look.as_ref() == Some(&(look.clone(), shown_bar)) {
+        if self.look.as_ref().is_some_and(|(l, s)| *s == shown_bar && (Arc::ptr_eq(l, look) || **l == **look)) {
             return;
         }
-        let was = self.look.replace((look.clone(), shown_bar));
-        if was.as_ref().is_none_or(|(l, _)| l != look) {
-            self.doc.set(ui, "size", look.size);
-            self.doc.set(ui, "colour", look.colour);
-            self.doc.set(ui, "plate", [0.0, 0.0, 0.0, look.plate]);
+        let was = self.look.replace((Arc::clone(look), shown_bar));
+        let look_changed = was.as_ref().is_none_or(|(l, _)| !Arc::ptr_eq(l, look) && **l != **look);
+        if look_changed {
+            self.doc.set_id(ui, binds.size, look.size);
+            self.doc.set_id(ui, binds.colour, look.colour);
+            self.doc.set_id(ui, binds.plate, [0.0, 0.0, 0.0, look.plate]);
             // Over the plate's own black, the wash makes `HOVER_WASH` of it.
             let wash = if look.plate < HOVER_WASH { 1.0 - (1.0 - HOVER_WASH) / (1.0 - look.plate) } else { 0.0 };
-            self.doc.set(ui, "wash", [0.0, 0.0, 0.0, wash]);
+            self.doc.set_id(ui, binds.wash, [0.0, 0.0, 0.0, wash]);
             let icon = if look.locked { Icon::LockOpen } else { Icon::LockClosed };
-            ui.tree.set_icon(self.doc.id("lock"), icon);
+            ui.tree.set_icon(ids.lock, icon);
             let stage = ui.window.work_area().map_or(1600.0, |(w, _)| w * 0.9);
-            self.doc.set(ui, "stage", stage);
+            self.doc.set_id(ui, binds.stage, stage);
             if was.as_ref().is_none_or(|(l, _)| l.font != look.font) {
                 ui.tree.set_font(look.font.as_deref());
             }
@@ -493,30 +663,30 @@ impl Overlay {
         let t = ui.now();
         let on = |b: bool| if b { 1.0 } else { 0.0 };
         let plate = if shown_bar && look.locked { LOCKED_HOVER } else { 1.0 };
-        let (b, p, w) = (self.doc.id("bar"), self.doc.id("plate"), self.doc.id("wash"));
-        ui.tree.animate(b, Prop::Opacity, on(shown_bar), HOVER_FADE, Ease::Linear, t);
-        ui.tree.animate(p, Prop::Opacity, plate, HOVER_FADE, Ease::Linear, t);
-        ui.tree.animate(w, Prop::Opacity, on(shown_bar && !look.locked), HOVER_FADE, Ease::Linear, t);
+        ui.tree.animate(ids.bar, Prop::Opacity, on(shown_bar), HOVER_FADE, Ease::Linear, t);
+        ui.tree.animate(ids.plate, Prop::Opacity, plate, HOVER_FADE, Ease::Linear, t);
+        ui.tree.animate(ids.wash, Prop::Opacity, on(shown_bar && !look.locked), HOVER_FADE, Ease::Linear, t);
     }
 
     /// The play button shows what a press does.
-    fn play_icon(&self, ui: &mut Ui) {
+    fn play_icon(&mut self, ui: &mut Ui) {
         let icon = if self.now.clock.playing { Icon::PauseFilled } else { Icon::PlayFilled };
-        ui.tree.set_icon(self.doc.id("play"), icon);
+        let play = self.handles().0.play;
+        ui.tree.set_icon(play, icon);
     }
 }
 
 /// The lines at `pos`, how far the first is sung (chars; -1: none, as before it starts; lyrics
 /// not stamped word by word have the line sung whole), and when the next line starts.
-fn lines_at(feed: &Feed, pos: Duration) -> (Lines, f32, Option<Duration>) {
+fn lines_at_payload(payload: &LyricsPayload, pos: Duration) -> (Lines, f32, Option<Duration>) {
     let none = |first: &str, second: &str| Lines {
         group: None,
         first: first.to_owned(),
         second: second.to_owned(),
         second_alpha: LAYER_ALPHA,
     };
-    let Some(lyrics) = feed.lyrics.as_ref().filter(|l| !l.groups.is_empty()) else {
-        return (none(&feed.title, &feed.artist), -1.0, None);
+    let Some(lyrics) = payload.lyrics.as_ref().filter(|l| !l.groups.is_empty()) else {
+        return (none(&payload.title, &payload.artist), -1.0, None);
     };
     let groups = &lyrics.groups;
     // Before the first line: it stands, not yet sung, until it starts.
@@ -525,7 +695,7 @@ fn lines_at(feed: &Feed, pos: Duration) -> (Lines, f32, Option<Duration>) {
     let g = &groups[i];
     let next = groups.get(i + 1);
     let first = g.lines.first().cloned().unwrap_or_else(|| "\u{266A}".to_owned());
-    let (second, alpha) = match feed.layer.as_deref().and_then(|id| g.layers.iter().find(|(l, _)| l == id)) {
+    let (second, alpha) = match payload.layer.as_deref().and_then(|id| g.layers.iter().find(|(l, _)| l == id)) {
         Some((_, text)) => (text.clone(), LAYER_ALPHA),
         None => match g.lines.get(1) {
             Some(text) => (text.clone(), LAYER_ALPHA),
@@ -541,8 +711,20 @@ fn lines_at(feed: &Feed, pos: Duration) -> (Lines, f32, Option<Duration>) {
     // Swept by its words only where every line is stamped so; else the line is lit whole.
     let end = next.map(|n| n.at);
     let whole = first.chars().count() as f32;
-    let sung = if feed.word_timed { g.sung(pos, end).unwrap_or(whole) } else { whole };
+    let sung = if payload.word_timed { g.sung(pos, end).unwrap_or(whole) } else { whole };
     lines_from(sung, end.filter(|at| *at > pos))
+}
+
+#[cfg(test)]
+fn lines_at(feed: &Feed, pos: Duration) -> (Lines, f32, Option<Duration>) {
+    let payload = LyricsPayload {
+        lyrics: feed.lyrics.clone(),
+        word_timed: feed.word_timed,
+        title: feed.title.clone(),
+        artist: feed.artist.clone(),
+        layer: feed.layer.clone(),
+    };
+    lines_at_payload(&payload, pos)
 }
 
 impl App for Overlay {
@@ -550,18 +732,19 @@ impl App for Overlay {
         ui.tree.set_clear([0.0; 4]);
         let root = ui.tree.root();
         self.doc.build(ui, root).unwrap_or_else(|e| panic!("desktop-lyrics.nui: {e}"));
-        for (k, v) in [("line", ""), ("second", "")] {
-            self.doc.set(ui, k, v);
-        }
-        self.doc.set(ui, "has-second", false);
-        self.doc.set(ui, "second-alpha", 1.0);
-        self.doc.set(ui, "sweep", -1.0);
+        let (_, binds) = self.handles();
+        self.doc.set_id(ui, binds.line, "");
+        self.doc.set_id(ui, binds.second, "");
+        self.doc.set_id(ui, binds.has_second, false);
+        self.doc.set_id(ui, binds.second_alpha, 1.0);
+        self.doc.set_id(ui, binds.sweep, -1.0);
         self.now = self.feed.locked().clone();
         self.present(ui);
         self.play_icon(ui);
     }
 
     fn event(&mut self, ui: &mut Ui, ev: Event) {
+        let ids = self.handles().0;
         match ev {
             Event::Message(m) if m.is::<Fed>() => {
                 self.now = self.feed.locked().clone();
@@ -590,8 +773,8 @@ impl App for Overlay {
                     self.touch_until = if ui.now() < self.touch_until { 0.0 } else { ui.now() + 3.0 };
                 }
             }
-            Event::Hover { id, on } if id == self.doc.id("content") => self.hovered = on,
-            Event::Hover { id, on } if id == self.doc.id("bar") => self.over_bar = on,
+            Event::Hover { id, on } if id == ids.content => self.hovered = on,
+            Event::Hover { id, on } if id == ids.bar => self.over_bar = on,
             Event::Moved => {
                 if let Some(p) = ui.window.place() {
                     self.tell(format!("set:{PLACE}:{}", place_text(p)));
@@ -607,7 +790,8 @@ impl App for Overlay {
     /// The window follows its content's laid-out size.
     fn after_layout(&mut self, ui: &mut Ui) {
         self.doc.update(ui);
-        let r = ui.tree.rect(self.doc.id("content"));
+        let content = self.handles().0.content;
+        let r = ui.tree.rect(content);
         let k = ui.scale();
         ui.window.set_size(r.w as f32 / k, r.h as f32 / k);
     }
@@ -615,7 +799,8 @@ impl App for Overlay {
     /// The plate moves it, unless it is locked; the bar's buttons are buttons.
     fn nc_hit(&self, ui: &Ui, x: i32, y: i32) -> NcHit {
         let locked = self.now.look.as_ref().is_some_and(|l| l.locked);
-        if !locked && ui.tree.rect(self.doc.id("plate")).contains(x, y) {
+        let plate = self.ids.map_or_else(|| self.doc.id("plate"), |ids| ids.plate);
+        if !locked && ui.tree.rect(plate).contains(x, y) {
             NcHit::Caption
         } else {
             NcHit::Client
@@ -632,7 +817,7 @@ pub mod headless {
     pub fn overlay(ui: &mut Ui, feed: Feed) -> Box<dyn App> {
         let (tx, _rx) = channel();
         let player = ui.waker(Fed);
-        let mut o = Overlay::new(ui, Arc::new(Mutex::new(feed)), tx, player);
+        let mut o = Overlay::new(ui, Arc::new(Mutex::new(feed.into())), tx, player);
         o.init(ui);
         novaui::app::settle(&mut o, ui, 0);
         Box::new(o)
@@ -723,7 +908,7 @@ mod tests {
         };
         let (tx, _rx) = channel();
         let player = ui.waker(Fed);
-        let mut o = Overlay::new(&mut ui, Arc::new(Mutex::new(feed)), tx, player);
+        let mut o = Overlay::new(&mut ui, Arc::new(Mutex::new(feed.into())), tx, player);
         o.init(&mut ui);
         novaui::app::settle(&mut o, &mut ui, 0);
         assert!(o.clock.ticking(), "sung: frames");
@@ -796,5 +981,36 @@ mod tests {
         assert_eq!(kept_place(Some(&place_text(p))), Some(p));
         assert_eq!(kept_place(Some("")), None);
         assert_eq!(kept_place(None), None);
+    }
+
+    #[test]
+    fn returning_to_current_line_mid_fade_restores_opacity() {
+        let mut ui = Ui::new(400, 120, 1.0);
+        let (tx, _) = std::sync::mpsc::channel();
+        let feed = Arc::new(Mutex::new(WireFeed::from(Feed {
+            open: true,
+            look: Some(Look::of(|_| None)),
+            ..Default::default()
+        })));
+        let waker = ui.waker(Tick);
+        let mut ov = Overlay::new(&mut ui, feed, tx, waker);
+        let root = ui.tree.root();
+        ov.doc.build(&mut ui, root).unwrap();
+        let lines_el = ov.doc.id("lines");
+        let a = Lines { group: Some(0), first: "first".into(), second: String::new(), second_alpha: 1.0 };
+        ov.show_lines(&mut ui, &a);
+        ov.fade = Some(LineFade::FadingOut { current: a.clone(), at: 0.0 });
+        ui.tree.set_opacity(lines_el, 0.2);
+        let t = 0.05;
+        let half = f64::from(LINE_FADE / 2.0);
+        if let Some(LineFade::FadingOut { current, .. }) = ov.fade.take() {
+            if current == a {
+                ui.tree.animate(lines_el, Prop::Opacity, 1.0, LINE_FADE / 2.0, Ease::Linear, t);
+                ov.fade = Some(LineFade::Idle(current));
+            }
+        }
+        assert!(matches!(ov.fade, Some(LineFade::Idle(ref l)) if *l == a));
+        ui.tree.tick(t + half + 0.05);
+        assert!(ui.tree.prop(lines_el, Prop::Opacity) > 0.99);
     }
 }

@@ -21,30 +21,38 @@ pub enum Show {
     Code(String),
 }
 
+enum Phase {
+    /// Waiting for `connect.begin` to answer.
+    Beginning { form: bool, _call: novaui::Task },
+    /// Session is active on the plugin; polling until it finishes, expires, or is cancelled.
+    Active { session: String, show: Option<Show>, every: f64, until: f64, call: Option<novaui::Task> },
+}
+
 pub struct Connection {
     pub plugin: String,
-    /// What the plugin asked to show (None until `connect.begin` answered).
-    pub show: Option<Show>,
-    /// The session the plugin named, once `connect.begin` answered.
-    session: Option<String>,
-    /// A `form` flow: its first poll is asked at once (the values went with `connect.begin`).
-    form: bool,
-    /// The plugin's poll cadence, and when the connection gives up (host time).
-    every: f64,
-    until: f64,
-    /// The call on its way (`connect.begin` or a poll): dropped with the connection.
-    call: Option<novaui::Task>,
     /// The next poll's time (`Msg::Connect`).
     clock: novaui::Clock,
+    phase: Phase,
 }
 
 impl Connection {
+    /// What the plugin asked to show (`None` until `connect.begin` answers with something).
+    pub fn show(&self) -> Option<&Show> {
+        match &self.phase {
+            Phase::Beginning { .. } => None,
+            Phase::Active { show, .. } => show.as_ref(),
+        }
+    }
+
     /// Asks nothing more of the plugin, what it shows kept (a screenshot of a connection
     /// waiting for the user).
     #[cfg(all(feature = "test-support", windows))] // the screenshot suites (Windows only)
     pub fn hold(&mut self) {
         self.clock.cancel();
-        self.call = None;
+        match &mut self.phase {
+            Phase::Beginning { .. } => {}
+            Phase::Active { call, .. } => *call = None,
+        }
     }
 }
 
@@ -62,6 +70,8 @@ pub enum Polled {
     Waiting(Option<Show>),
     /// Signed in, as this account (its credential is in the vault).
     Done(String),
+    /// Terminal plugin verdict (expired or failed): the plugin already ended its session.
+    Failed(String),
 }
 
 /// The poll cadence when the plugin names none, and the range it may name.
@@ -105,7 +115,7 @@ pub fn start(p: &mut Player, ui: &mut Ui, plugin: &str, fields: Vec<(String, Str
     let form = flow == "form";
     let id = plugin.to_owned();
     let call = ui.spawn_waiting(
-        move |_| {
+        move |tok| {
             let mut params = vec![("flow", Value::Str(flow))];
             if form {
                 params.push(("fields", Value::Obj(fields.into_iter().map(|(k, v)| (k, Value::Str(v))).collect())));
@@ -114,6 +124,10 @@ pub fn start(p: &mut Player, ui: &mut Ui, plugin: &str, fields: Vec<(String, Str
             let Some(session) = begun.str("session").filter(|s| !s.is_empty()).map(str::to_owned) else {
                 return Err(novaui::i18n::t("err.connect-no-session", &[]));
             };
+            if tok.cancelled() {
+                cancel(&id, &session);
+                return Err(String::new());
+            }
             // The plugin holds the session from here: every way out but its own verdict says so.
             let show = show_of(&begun);
             if show.is_none() && !form {
@@ -123,29 +137,25 @@ pub fn start(p: &mut Player, ui: &mut Ui, plugin: &str, fields: Vec<(String, Str
             let every = begun
                 .num("poll_ms")
                 .map_or(POLL_DEFAULT, |ms| Duration::from_millis((ms as u64).clamp(POLL_RANGE.0, POLL_RANGE.1)));
-            let limit =
-                begun.num("expires_s").map_or(EXPIRES_DEFAULT, |s| Duration::from_secs((s as u64).min(EXPIRES_MAX)));
+            let limit = begun
+                .num("expires_s")
+                .map_or(EXPIRES_DEFAULT, |s| Duration::from_secs((s as u64).clamp(10, EXPIRES_MAX)));
             Ok(Begun { session, show, every, limit })
         },
         |r| Landed(Job::ConnectBegun(r)),
     );
     p.plugin.connection = Some(Connection {
         plugin: plugin.to_owned(),
-        show: None,
-        session: None,
-        form,
-        every: 0.0,
-        until: f64::INFINITY,
-        call: Some(call),
         clock: ui.clock(crate::app::Msg::Connect),
+        phase: Phase::Beginning { form, _call: call },
     });
 }
 
 /// Ends a connection the user or the app left (another one, a cancel, a sign-out, the plugin
 /// removed): the plugin is told its session is off, as an errand.
 pub fn call_off(errands: &mut crate::app::Tasks, ui: &mut Ui, c: Connection) {
-    if let Some(session) = c.session.clone() {
-        let plugin = c.plugin.clone();
+    if let Phase::Active { session, .. } = c.phase {
+        let plugin = c.plugin;
         let task = ui.spawn_waiting(move |_| cancel(&plugin, &session), |()| ());
         errands.hold(Some(task));
     }
@@ -156,8 +166,8 @@ fn shown(p: &mut Player, show: Show) {
     if let Show::Url(u) = &show {
         novaui::platform::open(u);
     }
-    if let Some(c) = p.plugin.connection.as_mut() {
-        c.show = Some(show);
+    if let Some(Connection { phase: Phase::Active { show: slot, .. }, .. }) = p.plugin.connection.as_mut() {
+        *slot = Some(show);
     }
     p.view_asks.push(ViewAsk::RefreshPlugins);
 }
@@ -170,11 +180,12 @@ pub fn begun(p: &mut Player, ui: &mut Ui, r: Result<Begun, String>) {
     };
     let now = ui.now();
     let Some(c) = p.plugin.connection.as_mut() else { return };
-    c.session = Some(b.session);
-    c.every = b.every.as_secs_f64();
-    c.until = now + b.limit.as_secs_f64();
+    let Phase::Beginning { form, .. } = c.phase else { return };
+    let every = b.every.as_secs_f64();
+    let until = now + b.limit.as_secs_f64();
+    c.phase = Phase::Active { session: b.session, show: None, every, until, call: None };
     // A form's values have been sent: its first poll is asked at once.
-    c.clock.at(if c.form { now } else { now + c.every });
+    c.clock.at(if form { now } else { now + every });
     if let Some(s) = b.show {
         shown(p, s);
     }
@@ -184,18 +195,19 @@ pub fn begun(p: &mut Player, ui: &mut Ui, r: Result<Begun, String>) {
 pub fn due(p: &mut Player, ui: &mut Ui) {
     let now = ui.now();
     let Some(c) = p.plugin.connection.as_mut() else { return };
-    let Some(session) = c.session.clone() else { return };
-    if c.call.as_ref().is_some_and(novaui::Task::pending) {
+    let Phase::Active { session, until, call, .. } = &mut c.phase else { return };
+    if call.as_ref().is_some_and(novaui::Task::pending) {
         return;
     }
-    if now > c.until {
+    if now > *until {
         let Some(plugin) = p.plugin.call_off_connection(ui) else { return };
         return finished_as(p, ui, &plugin, Err(novaui::i18n::t("err.connect-timeout", &[])));
     }
+    let session = session.clone();
     let (plugin, acc) = (c.plugin.clone(), p.plugin.accounts.clone());
-    c.call = Some(ui.spawn_waiting(
-        move |_| {
-            let r = host().ask(&plugin, "connect.poll", &[("session", Value::Str(session))])?;
+    *call = Some(ui.spawn_waiting(
+        move |tok| {
+            let r = host().ask(&plugin, "connect.poll", &[("session", Value::Str(session.clone()))])?;
             match r.str("state") {
                 Some("done") => {
                     let credential = r.str("credential").unwrap_or_default().to_owned();
@@ -206,6 +218,10 @@ pub fn due(p: &mut Player, ui: &mut Ui) {
                     if credential.is_empty() {
                         return Err(novaui::i18n::t("err.connect-no-credentials", &[]));
                     }
+                    if tok.cancelled() {
+                        end_now(&plugin, &credential);
+                        return Err(String::new());
+                    }
                     match acc.save(&plugin, &credential, &who) {
                         Ok(()) => Ok(Polled::Done(who)),
                         Err(e) => {
@@ -215,11 +231,16 @@ pub fn due(p: &mut Player, ui: &mut Ui) {
                         }
                     }
                 }
-                Some("expired") => Err(novaui::i18n::t("err.connect-expired", &[])),
-                Some("failed") => {
-                    Err(r.str("error").map_or_else(|| novaui::i18n::t("err.connect-failed", &[]), str::to_owned))
+                Some("expired") => Ok(Polled::Failed(novaui::i18n::t("err.connect-expired", &[]))),
+                Some("failed") => Ok(Polled::Failed(
+                    r.str("error").map_or_else(|| novaui::i18n::t("err.connect-failed", &[]), str::to_owned),
+                )),
+                _ => {
+                    if tok.cancelled() {
+                        cancel(&plugin, &session);
+                    }
+                    Ok(Polled::Waiting(show_of(&r)))
                 }
-                _ => Ok(Polled::Waiting(show_of(&r))),
             }
         },
         |r| Landed(Job::ConnectPolled(r)),
@@ -232,14 +253,20 @@ pub fn polled(p: &mut Player, ui: &mut Ui, r: Result<Polled, String>) {
         Ok(Polled::Waiting(show)) => {
             let now = ui.now();
             let Some(c) = p.plugin.connection.as_mut() else { return };
-            c.clock.at(now + c.every);
+            let Phase::Active { every, show: cur_show, .. } = &c.phase else { return };
+            c.clock.at(now + *every);
             // A QR code that was renewed, a code that changed.
-            if let Some(s) = show.filter(|s| Some(s) != c.show.as_ref()) {
+            if let Some(s) = show.filter(|s| Some(s) != cur_show.as_ref()) {
                 shown(p, s);
             }
         }
         Ok(Polled::Done(who)) => finished(p, ui, Ok(who)),
-        Err(e) => finished(p, ui, Err(e)),
+        Ok(Polled::Failed(e)) => finished(p, ui, Err(e)),
+        Err(e) => {
+            // A poll error may come from a timeout or exited plugin process; do not call
+            // `connect.cancel`, which would respawn a dead process.
+            finished(p, ui, Err(e));
+        }
     }
 }
 

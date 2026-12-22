@@ -21,7 +21,7 @@
 
 use crate::player_core::clap::{self, EffectKey, EffectParam, Effects};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
@@ -67,6 +67,17 @@ pub struct Found {
     pub vendor: String,
 }
 
+/// State of asynchronous effect-parameter reading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ParamRead {
+    #[default]
+    Idle,
+    InFlight {
+        key: EffectKey,
+        stale: bool,
+    },
+}
+
 pub struct EffectsModel {
     /// What every session the engine opens plays through.
     pub chain: Effects,
@@ -78,8 +89,13 @@ pub struct EffectsModel {
     dir: Option<PathBuf>,
     /// The chain's change count as last written.
     written: u64,
-    /// The change count once the kept chain had loaded (its effects are made after `load`).
-    loaded: Arc<AtomicU64>,
+    /// Number of kept effects still loading on the plugin host thread.
+    load_pending: Arc<AtomicUsize>,
+    /// Set once the last kept effect finishes loading so `writer()` can skip saving an untouched
+    /// chain without clobbering user edits made during load.
+    load_done: Arc<AtomicBool>,
+    /// True when the user mutated the chain or a parameter before the initial load was acknowledged.
+    dirty_during_load: bool,
     /// The change count as last looked at (`Player::turn`): when it moves, what is shown is read
     /// again and the chain is kept.
     pub seen: u64,
@@ -87,9 +103,13 @@ pub struct EffectsModel {
     pub listed: Vec<EffectKey>,
     /// The parameters of the effect whose level is shown, as last read: its key and them.
     pub params: Option<(EffectKey, Vec<EffectParam>)>,
-    /// A read of them is under way; `again`: the chain changed meanwhile, read once more after.
-    pub reading: bool,
-    pub again: bool,
+    /// Monotonic revision bumped whenever `params` changes (read or locally set).
+    pub params_version: u64,
+    /// Number of local host `set_param` writes whose synchronous `changes` bumps should be
+    /// absorbed without triggering a full `read_effect_params()` loopback reread.
+    host_param_writes: u64,
+    /// In-flight parameter read state.
+    param_read: ParamRead,
 }
 
 impl EffectsModel {
@@ -97,9 +117,10 @@ impl EffectsModel {
     /// loaded any more (its file gone) is left out.
     pub fn load(dir: Option<PathBuf>) -> Self {
         let chain = Effects::new();
-        let loaded: Arc<AtomicU64> = Arc::default();
+        let load_pending: Arc<AtomicUsize> = Arc::default();
+        let load_done: Arc<AtomicBool> = Arc::default();
         if let Some(dir) = &dir {
-            let text = std::fs::read_to_string(dir.join("effects.txt")).unwrap_or_default();
+            let text = crate::files::read_kept(&dir.join("effects.txt"), |t| Some(t.to_owned())).unwrap_or_default();
             for (n, line) in text.lines().enumerate() {
                 let Some((on, id, path)) = parse_line(line) else { continue };
                 // A file that is gone (an unplugged drive) is not handed to the loader, which
@@ -110,13 +131,15 @@ impl EffectsModel {
                 let state = std::fs::read(state_file(dir, n)).ok();
                 // Made on the plugin host thread, in order: the UI never waits for a plugin's
                 // load (a song opened meanwhile waits for the chain, player-core's `stage`).
-                let (made, loaded) = (chain.clone(), loaded.clone());
+                load_pending.fetch_add(1, Ordering::AcqRel);
+                let (made, pending, done) = (chain.clone(), load_pending.clone(), load_done.clone());
                 chain.add_then(Path::new(path), id, state, move |key| {
                     if let Ok(key) = key {
                         made.set_bypass(key, !on);
                     }
-                    // What loading changed is what is kept already.
-                    loaded.store(made.changes(), Ordering::Release);
+                    if pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        done.store(true, Ordering::Release);
+                    }
                 });
             }
         }
@@ -127,12 +150,15 @@ impl EffectsModel {
             scan: None,
             dir,
             written,
-            loaded,
+            load_pending,
+            load_done,
+            dirty_during_load: false,
             listed: Vec::new(),
             seen: written,
             params: None,
-            reading: false,
-            again: false,
+            params_version: 0,
+            host_param_writes: 0,
+            param_read: ParamRead::Idle,
         }
     }
 
@@ -140,10 +166,63 @@ impl EffectsModel {
         Self::load(crate::data_dir())
     }
 
+    /// Key of the effect currently at index `at` in the chain.
+    pub fn key_at(&self, at: usize) -> Option<EffectKey> {
+        self.chain.list().get(at).map(|e| e.key)
+    }
+
+    /// Current chain index of `key`.
+    pub fn index_of(&self, key: EffectKey) -> Option<usize> {
+        self.chain.list().iter().position(|e| e.key == key)
+    }
+
+    /// Adds the scanned effect at index `at` in [`EffectsModel::found`].
+    pub fn add_found(
+        &mut self,
+        at: usize,
+        parent: isize,
+        report: impl FnOnce(Result<(), String>) + Send + 'static,
+    ) -> Result<(), String> {
+        let found = self.found.as_ref().and_then(|f| f.get(at)).ok_or_else(String::new)?;
+        self.dirty_during_load = true;
+        // Made on the plugin host thread; its window is built there too, hidden, once it is.
+        let chain = self.chain.clone();
+        self.chain.add_then(&found.path, &found.id, None, move |key| match key {
+            Ok(_) => chain.prepare_windows(parent),
+            Err(why) => report(Err(why)),
+        });
+        Ok(())
+    }
+
+    /// Does `verb` to the effect identified by `key`, with `parent` the window an effect's window
+    /// floats above. Using `EffectKey` avoids index drift while async adds/removals are in flight.
+    pub fn apply_key(
+        &mut self,
+        verb: EffectVerb,
+        key: EffectKey,
+        parent: isize,
+        report: impl FnOnce(Result<(), String>) + Send + 'static,
+    ) -> Result<(), String> {
+        let list = self.chain.list();
+        let Some(at) = list.iter().position(|e| e.key == key) else { return Ok(()) };
+        let bypass = list[at].bypass;
+        self.dirty_during_load = true;
+        match verb {
+            EffectVerb::Add => {}
+            EffectVerb::Remove => {
+                self.chain.remove(key);
+            }
+            EffectVerb::Up => self.chain.move_to(key, at.saturating_sub(1)),
+            EffectVerb::Down => self.chain.move_to(key, at + 1),
+            EffectVerb::Bypass => self.chain.set_bypass(key, !bypass),
+            EffectVerb::Window => self.chain.open_window_then(key, parent, report),
+        }
+        Ok(())
+    }
+
     /// Does `verb` to the effect at `at` (its place in the chain; for `Add`, in `found`), with
-    /// `parent` the window an effect's window floats above. The error says why it failed;
-    /// `Window` does not wait for the plugin to build its window: `opened` gets the outcome, on
-    /// another thread.
+    /// `parent` the window an effect's window floats above. Compatibility wrapper over
+    /// [`EffectsModel::add_found`] and [`EffectsModel::apply_key`].
     pub fn apply(
         &mut self,
         verb: EffectVerb,
@@ -152,28 +231,10 @@ impl EffectsModel {
         report: impl FnOnce(Result<(), String>) + Send + 'static,
     ) -> Result<(), String> {
         if verb == EffectVerb::Add {
-            let found = self.found.as_ref().and_then(|f| f.get(at)).ok_or_else(String::new)?;
-            // Made on the plugin host thread; its window is built there too, hidden, once it is.
-            let chain = self.chain.clone();
-            self.chain.add_then(&found.path, &found.id, None, move |key| match key {
-                Ok(_) => chain.prepare_windows(parent),
-                Err(why) => report(Err(why)),
-            });
-            return Ok(());
+            return self.add_found(at, parent, report);
         }
-        let list = self.chain.list();
-        let Some(effect) = list.get(at) else { return Ok(()) };
-        match verb {
-            EffectVerb::Add => {}
-            EffectVerb::Remove => {
-                self.chain.remove(effect.key);
-            }
-            EffectVerb::Up => self.chain.move_to(effect.key, at.saturating_sub(1)),
-            EffectVerb::Down => self.chain.move_to(effect.key, at + 1),
-            EffectVerb::Bypass => self.chain.set_bypass(effect.key, !effect.bypass),
-            EffectVerb::Window => self.chain.open_window_then(effect.key, parent, report),
-        }
-        Ok(())
+        let Some(key) = self.key_at(at) else { return Ok(()) };
+        self.apply_key(verb, key, parent, report)
     }
 
     /// Builds the effects' windows, hidden, in the background (a plugin may take most of a
@@ -185,7 +246,14 @@ impl EffectsModel {
     /// What writes the chain and each effect's state as they are now (the states asked of the
     /// plugin host thread where it runs: the store's thread), unless it is written already.
     pub fn writer(&mut self) -> Option<impl FnOnce() + Send + 'static> {
-        self.written = self.written.max(self.loaded.swap(0, Ordering::AcqRel));
+        if self.load_pending.load(Ordering::Acquire) > 0 {
+            return None;
+        }
+        if self.load_done.swap(false, Ordering::AcqRel) && !self.dirty_during_load {
+            self.written = self.chain.changes();
+            return None;
+        }
+        self.dirty_during_load = false;
         let changes = self.chain.changes();
         if changes == self.written {
             return None;
@@ -196,47 +264,99 @@ impl EffectsModel {
         Some(move || write(&dir, &chain, &list))
     }
 
-    /// Reads the parameters of the effect at `at` without waiting: `done` gets its key and them,
-    /// on another thread. One read at a time: asked during one, it is made again after
-    /// (`again`). False: there is no effect at `at`.
+    /// Reads the parameters of `key` without waiting: `done` gets its key and parameters on
+    /// another thread. One read at a time: asked during one, it is repeated after.
+    pub fn read_params_for(
+        &mut self,
+        key: EffectKey,
+        done: impl FnOnce(EffectKey, Result<Vec<EffectParam>, String>) + Send + 'static,
+    ) -> bool {
+        if self.index_of(key).is_none() {
+            return false;
+        }
+        if let ParamRead::InFlight { stale, .. } = &mut self.param_read {
+            *stale = true;
+            return true;
+        }
+        self.param_read = ParamRead::InFlight { key, stale: false };
+        self.chain.params_then(key, move |params| done(key, params));
+        true
+    }
+
+    /// Reads the parameters of the effect at `at` without waiting. Compatibility wrapper over
+    /// [`EffectsModel::read_params_for`].
     pub fn read_params(
         &mut self,
         at: usize,
         done: impl FnOnce(EffectKey, Result<Vec<EffectParam>, String>) + Send + 'static,
     ) -> bool {
-        let Some(key) = self.chain.list().get(at).map(|e| e.key) else { return false };
-        if self.reading {
-            self.again = true;
-            return true;
-        }
-        self.reading = true;
-        self.chain.params_then(key, move |params| done(key, params));
-        true
+        let Some(key) = self.key_at(at) else { return false };
+        self.read_params_for(key, done)
     }
 
-    /// A read's result: kept when it is of the effect at `at` (none: it is gone). True: read
-    /// again, the chain changed while it was made.
-    pub fn params_read(&mut self, at: usize, key: EffectKey, params: Result<Vec<EffectParam>, String>) -> bool {
-        self.reading = false;
-        if self.chain.list().get(at).map(|e| e.key) == Some(key) {
+    /// Records the result of a parameter read for `target`. Returns `true` when another read was
+    /// requested while this one was in flight.
+    pub fn params_read_for(
+        &mut self,
+        target: EffectKey,
+        key: EffectKey,
+        params: Result<Vec<EffectParam>, String>,
+    ) -> bool {
+        let stale = match std::mem::take(&mut self.param_read) {
+            ParamRead::InFlight { stale, .. } => stale,
+            ParamRead::Idle => false,
+        };
+        if target == key && self.index_of(key).is_some() {
             self.params = Some((key, params.unwrap_or_default()));
+            self.params_version += 1;
         }
-        std::mem::take(&mut self.again)
+        stale
     }
 
-    /// Sets parameter `id` of the effect at `at` (the plugin takes it with its next block, or at
-    /// once while nothing plays): its window shows it, the chain's change count moves.
-    pub fn set_param(&mut self, at: usize, id: u32, value: f64) {
-        let Some(key) = self.chain.list().get(at).map(|e| e.key) else { return };
-        let _ = self.chain.set_param(key, id, value);
-        // Shown at once; the next read confirms it.
+    /// A read's result: kept when it is of the effect at `at` (none: it is gone). Compatibility
+    /// wrapper over [`EffectsModel::params_read_for`].
+    pub fn params_read(&mut self, at: usize, key: EffectKey, params: Result<Vec<EffectParam>, String>) -> bool {
+        let Some(target) = self.key_at(at) else {
+            return match std::mem::take(&mut self.param_read) {
+                ParamRead::InFlight { stale, .. } => stale,
+                ParamRead::Idle => false,
+            };
+        };
+        self.params_read_for(target, key, params)
+    }
+
+    /// Sets parameter `id` of `key` without allocating a chain snapshot or triggering a
+    /// redundant full parameter reread when `effects_turn` observes the resulting change bump.
+    pub fn set_param_for(&mut self, key: EffectKey, id: u32, value: f64) {
+        if self.chain.set_param(key, id, value).is_err() {
+            return;
+        }
+        self.dirty_during_load = true;
+        self.host_param_writes = self.host_param_writes.wrapping_add(1);
+        // Shown at once; plugin-initiated changes still trigger a read in `effects_turn`.
         if let Some((shown, params)) = &mut self.params {
             if *shown == key {
                 if let Some(p) = params.iter_mut().find(|p| p.id == id) {
                     p.value = value;
+                    self.params_version += 1;
                 }
             }
         }
+    }
+
+    /// Sets parameter `id` of the effect at `at`. Compatibility wrapper over
+    /// [`EffectsModel::set_param_for`].
+    pub fn set_param(&mut self, at: usize, id: u32, value: f64) {
+        let Some(key) = self.key_at(at) else { return };
+        self.set_param_for(key, id, value);
+    }
+
+    /// Consumes up to `delta` chain change bumps caused by local host `set_param` writes so
+    /// callers can distinguish plugin-initiated changes from host echoes.
+    pub(crate) fn take_host_param_writes(&mut self, delta: u64) -> u64 {
+        let absorbed = delta.min(self.host_param_writes);
+        self.host_param_writes -= absorbed;
+        absorbed
     }
 
     /// Finds the effects that can be added, as a task (a child process per file it has not
@@ -327,21 +447,57 @@ pub fn scan(cache: Option<&Path>, files: &[PathBuf], open: &dyn Fn(&Path) -> Res
     found
 }
 
-/// Opens `file` in a child process (`--scan-clap`): a plugin that crashes there fails only its
-/// own scan.
+/// Opens `file` in a child process (`--scan-clap`): a plugin that crashes or hangs there fails
+/// only its own scan.
 fn scan_in_child(file: &Path) -> Result<Described, String> {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    const SCAN_TIMEOUT: Duration = Duration::from_secs(10);
+
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let out = std::process::Command::new(exe)
+    let mut child = std::process::Command::new(exe)
         .arg("--scan-clap")
         .arg(file)
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .output()
+        .spawn()
         .map_err(|e| e.to_string())?;
-    if !out.status.success() {
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("the scan of {} failed", file.display()));
+    };
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + SCAN_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(format!("the scan of {} timed out", file.display()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(e.to_string());
+            }
+        }
+    };
+    let out = reader.join().unwrap_or_default();
+    if !status.success() {
         return Err(format!("the scan of {} failed", file.display()));
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
+    Ok(String::from_utf8_lossy(&out)
         .lines()
         .filter_map(|l| {
             let mut f = l.split('\t');
@@ -470,5 +626,16 @@ mod tests {
         }
         assert!(std::fs::read_to_string(dir.join("effects.txt")).unwrap().contains("gone"), "untouched");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn take_host_param_writes_distinguishes_host_echo_from_plugin_changes() {
+        let mut m = EffectsModel::load(None);
+        m.host_param_writes = 2;
+        assert_eq!(m.take_host_param_writes(1), 1);
+        assert_eq!(m.host_param_writes, 1);
+        assert_eq!(m.take_host_param_writes(3), 1);
+        assert_eq!(m.host_param_writes, 0);
+        assert_eq!(m.take_host_param_writes(1), 0);
     }
 }

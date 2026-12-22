@@ -19,19 +19,31 @@ pub(crate) fn layout_state(v: &mut Views, ui: &mut Ui) {
         v.doc.set(ui, "has-res", res);
         v.doc.set(ui, "has-top-row", face);
     }
-    let rows = title_rows(v, ui);
-    v.doc.set(ui, "title-rows", rows as f32);
     v.doc.set(ui, "panel-open", v.side_panel.open_amount);
     crate::views::update_doc(v.doc, v.doc_clock, ui);
+    let col_w = v.doc.num("col_w").max(1.0);
+    let title_key = (
+        v.now_playing.title_version,
+        (col_w * ui.tree.scale()).round() as i32,
+        (v.doc.num("text_scale") * 100.0).round() as i32,
+    );
+    if v.now_playing.title_rows_key != Some(title_key) {
+        let rows = title_rows(v, ui, col_w) as f32;
+        v.now_playing.title_rows_key = Some(title_key);
+        if (v.now_playing.title_rows - rows).abs() > 0.01 {
+            v.now_playing.title_rows = rows;
+            v.doc.set(ui, "title-rows", rows);
+            crate::views::update_doc(v.doc, v.doc_clock, ui);
+        }
+    }
     v.side_panel.place(ui, v.doc);
 }
 
 /// Title lines at the column's width (1 or 2): the layout's words block depends on it. NovaUI
 /// breaks the title as its layout will (its size, line, weight and line limit are the sheet's),
 /// from its text cache.
-fn title_rows(v: &mut Views, ui: &mut Ui) -> usize {
-    let t = v.id(&v.now_playing.block("title"));
-    let col = v.doc.num("col_w").max(1.0);
+fn title_rows(v: &mut Views, ui: &mut Ui, col: f32) -> usize {
+    let t = v.now_playing.title_id(ui, v.doc);
     ui.tree.text_lines(t, col).clamp(1, 2)
 }
 

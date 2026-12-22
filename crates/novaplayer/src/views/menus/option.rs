@@ -8,7 +8,7 @@ use novaui::*;
 /// "96 kHz / 24-bit FLAC · 高清臻音"), the one it plays at checked (the output flyout's rows).
 pub fn open_option_menu(v: &mut Views, ui: &mut Ui, m: &Models, list: Vec<crate::plugins::client::OptionValue>) {
     let menu = begin(v, ui, Kind::Option { song: m.playback.song_version });
-    let now = m.playback.snap.option.as_ref().map(|(id, _)| id.clone());
+    let now = m.playback.snap.option.as_deref().map(|(id, _)| id.as_str());
     // The playing song's plugin's, also while another list is shown.
     let tpl = m.playing_queue().current_plugin().and_then(|(pl, _)| m.plugin.registry.style_res(&pl));
     let rows: Vec<(String, String, bool)> = list
@@ -22,7 +22,7 @@ pub fn open_option_menu(v: &mut Views, ui: &mut Ui, m: &Models, list: Vec<crate:
             } else {
                 format!("{} {}", q.label, q.name)
             };
-            (label, q.id.clone(), now.as_deref() == Some(q.id.as_str()))
+            (label, q.id.clone(), now == Some(q.id.as_str()))
         })
         .collect();
     for (k, (label, id, on)) in rows.iter().enumerate() {

@@ -6,8 +6,30 @@
 //! how it gets there (which slot, which block, the shared crossfade clock).
 
 use crate::library;
-use novaui::dsl::Doc;
+use novaui::dsl::{BindId, Doc};
 use novaui::*;
+
+#[derive(Clone, Copy)]
+struct WordsSlotIds {
+    root: Id,
+    title_el: Id,
+    title: BindId,
+    artist: BindId,
+    album: BindId,
+    res: BindId,
+    res_note: BindId,
+    artist_el: Id,
+    album_el: Id,
+    res_line: Id,
+}
+
+#[derive(Clone, Copy)]
+struct NowPlayingIds {
+    note: Id,
+    field: Id,
+    cover: Id,
+    slots: [WordsSlotIds; 2],
+}
 
 /// One of the two artwork slots: the backdrop's field and the cover.
 #[derive(Clone, Default, PartialEq)]
@@ -94,6 +116,8 @@ pub struct NowPlaying {
     /// Which image slot holds the current artwork (the other is the one fading out).
     slot_b: bool,
     slots: [Slot; 2],
+    /// Last target scale animated toward on `#cover` (retargeted immediately on change).
+    scale_target: f32,
     /// The field under no cover.
     default_field: Option<ImageHandle>,
     /// Which words block holds the song (the other dissolves away), and what each holds.
@@ -124,12 +148,19 @@ pub struct NowPlaying {
     /// `layout_state` has written the face's facts since the face last changed (`Msg::Track`
     /// clears it).
     pub(crate) layout_current: bool,
+    /// Incremented when the displayed title text or font changes (`layout::title_rows` cache).
+    pub(crate) title_version: u64,
+    /// Cached `(title_version, col_w_px, text_scale_pct)` for `layout::title_rows`.
+    pub(crate) title_rows_key: Option<(u64, i32, i32)>,
+    /// Last `title-rows` value written to the sheet (a state binding, not a declared number).
+    pub(crate) title_rows: f32,
     /// Asked for, not yet on screen (`present`).
     pending: Vec<Op>,
     /// The resolution line opens the option flyout (the song's plugin has an option); written
     /// to the line's elements at present when it was armed again.
     option_armed: bool,
     option_stale: bool,
+    ids: Option<NowPlayingIds>,
 }
 
 impl NowPlaying {
@@ -139,6 +170,7 @@ impl NowPlaying {
             clock: ui.clock(crate::app::Msg::NowPlaying),
             slot_b: Default::default(),
             slots: Default::default(),
+            scale_target: ART_HELD,
             default_field: Default::default(),
             words_b: Default::default(),
             words: Default::default(),
@@ -154,10 +186,57 @@ impl NowPlaying {
             cover_editable: Default::default(),
             layers_off: Default::default(),
             layout_current: Default::default(),
+            title_version: 0,
+            title_rows_key: None,
+            title_rows: 0.0,
             pending: Default::default(),
             option_armed: Default::default(),
             option_stale: Default::default(),
+            ids: None,
         }
+    }
+
+    fn ensure_ids(&mut self, ui: &Ui, doc: &mut Doc) -> NowPlayingIds {
+        if let Some(ids) = self.ids {
+            if ui.tree.alive(ids.cover) {
+                return ids;
+            }
+        }
+        let slot = |doc: &mut Doc, sfx: &str, root: &str| {
+            let (title_n, artist_n, album_n, res_n, res_note_n, res_line_n) = if sfx.is_empty() {
+                ("title", "artist", "album", "res", "res-note", "res-line")
+            } else {
+                ("title-b", "artist-b", "album-b", "res-b", "res-note-b", "res-line-b")
+            };
+            WordsSlotIds {
+                root: doc.id(root),
+                title_el: doc.id(title_n),
+                title: doc.bind_handle(title_n),
+                artist: doc.bind_handle(artist_n),
+                album: doc.bind_handle(album_n),
+                res: doc.bind_handle(res_n),
+                res_note: doc.bind_handle(res_note_n),
+                artist_el: doc.id(artist_n),
+                album_el: doc.id(album_n),
+                res_line: doc.id(res_line_n),
+            }
+        };
+        let slot_a = slot(doc, "", "words-a");
+        let slot_b = slot(doc, "-b", "words-b");
+        let ids = NowPlayingIds {
+            note: doc.id("note"),
+            field: doc.id("field"),
+            cover: doc.id("cover"),
+            slots: [slot_a, slot_b],
+        };
+        self.ids = Some(ids);
+        ids
+    }
+
+    /// The standing title element's id without string formatting or hash lookups.
+    pub(crate) fn title_id(&mut self, ui: &Ui, doc: &mut Doc) -> Id {
+        let ids = self.ensure_ids(ui, doc);
+        ids.slots[usize::from(self.words_b)].title_el
     }
 }
 
@@ -223,17 +302,17 @@ impl NowPlaying {
 
     /// Writes what was asked since the last present, in order.
     pub fn present(&mut self, ui: &mut Ui, doc: &mut Doc) {
+        let ids = self.ensure_ids(ui, doc);
         for op in std::mem::take(&mut self.pending) {
             match op {
-                Op::Words(w, fade) => self.write_words(ui, doc, w, fade),
-                Op::Cover(c) => self.write_cover(ui, doc, c),
-                Op::ClearCover => self.write_clear_cover(ui, doc),
+                Op::Words(w, fade) => self.write_words(ui, doc, ids, w, fade),
+                Op::Cover(c) => self.write_cover(ui, ids, c),
+                Op::ClearCover => self.write_clear_cover(ui, ids),
             }
         }
         if std::mem::take(&mut self.option_stale) {
             let on = self.option_armed;
-            for n in ["res-line", "res-line-b"] {
-                let id = doc.id(n);
+            for id in [ids.slots[0].res_line, ids.slots[1].res_line] {
                 ui.tree.set_action(id, if on { Some("option-menu") } else { None });
                 ui.tree.set_visual(id, |v| {
                     v.hit = on;
@@ -243,28 +322,28 @@ impl NowPlaying {
         }
     }
 
-    fn write_words(&mut self, ui: &mut Ui, doc: &mut Doc, w: Words, fade: bool) {
+    fn write_words(&mut self, ui: &mut Ui, doc: &mut Doc, ids: NowPlayingIds, w: Words, fade: bool) {
         let cur = usize::from(self.words_b);
         if self.words[cur] == w {
             return;
         }
         let b = if fade && !self.words[cur].is_empty() { !self.words_b } else { self.words_b };
-        let sfx = if b { "-b" } else { "" };
-        for (n, v) in [("title", &w.title), ("artist", &w.artist), ("album", &w.album)] {
-            doc.set(ui, &format!("{n}{sfx}"), v.as_str());
-        }
-        doc.set(ui, &format!("res{sfx}"), w.res_main.as_str());
-        doc.set(ui, &format!("res-note{sfx}"), w.res_note.as_str());
-        for (n, shown) in [
-            ("artist", !w.artist.is_empty()),
-            ("album", !w.album.is_empty()),
-            ("res-line", !w.res.is_empty() || !w.res_note.is_empty()),
+        let slot = ids.slots[usize::from(b)];
+        doc.set_id(ui, slot.title, w.title.as_str());
+        doc.set_id(ui, slot.artist, w.artist.as_str());
+        doc.set_id(ui, slot.album, w.album.as_str());
+        doc.set_id(ui, slot.res, w.res_main.as_str());
+        doc.set_id(ui, slot.res_note, w.res_note.as_str());
+        for (id, shown) in [
+            (slot.artist_el, !w.artist.is_empty()),
+            (slot.album_el, !w.album.is_empty()),
+            (slot.res_line, !w.res.is_empty() || !w.res_note.is_empty()),
         ] {
-            let id = doc.id(&format!("{n}{sfx}"));
             ui.tree.set_layout(id, |l| l.display = if shown { Display::Flex } else { Display::None });
         }
         self.words[usize::from(b)] = w;
-        let (up, away) = (doc.id(if b { "words-b" } else { "words-a" }), doc.id(if b { "words-a" } else { "words-b" }));
+        self.title_version = self.title_version.wrapping_add(1);
+        let (up, away) = (slot.root, ids.slots[usize::from(!b)].root);
         if b != self.words_b {
             // One dissolve, linear, on the artwork's clock (whatever is left of it).
             let t0 = self.fade.map_or(ui.now(), |f| f.t0.max(ui.now() - 0.016));
@@ -278,13 +357,13 @@ impl NowPlaying {
         }
     }
 
-    fn write_cover(&mut self, ui: &mut Ui, doc: &Doc, cover: Option<library::Cover>) {
+    fn write_cover(&mut self, ui: &mut Ui, ids: NowPlayingIds, cover: Option<library::Cover>) {
         let has_cover = cover.is_some();
         let slot = match cover {
             Some(c) => Slot { field: Some(c.field), cover: Some(c.image) },
             None => Slot { field: Some(library::default_field()), cover: None },
         };
-        ui.tree.set_visible(doc.id("note"), !has_cover);
+        ui.tree.set_visible(ids.note, !has_cover);
         // The same picture again (the next song of one album): nothing changes, so nothing fades.
         // Equal pixels are one handle, so this compares content.
         if self.slots[usize::from(self.slot_b)] == slot {
@@ -297,8 +376,8 @@ impl NowPlaying {
         self.lead = Lead::Unknown;
     }
 
-    fn write_clear_cover(&mut self, ui: &mut Ui, doc: &Doc) {
-        ui.tree.set_visible(doc.id("note"), true);
+    fn write_clear_cover(&mut self, ui: &mut Ui, ids: NowPlayingIds) {
+        ui.tree.set_visible(ids.note, true);
         self.slots[usize::from(self.slot_b)].cover = None;
     }
 
@@ -361,8 +440,11 @@ impl NowPlaying {
             Some(of) if fade < 1.0 => Content::Effect(fc(of, 1.0), Some(fc(base, fade))),
             _ => Content::Effect(fc(base, 1.0), None),
         };
-        ui.tree.set_content(doc.id("field"), field);
-        let cover = doc.id("cover");
+        let (field_id, cover) = match self.ids {
+            Some(ids) if ui.tree.alive(ids.cover) => (ids.field, ids.cover),
+            _ => (doc.id("field"), doc.id("cover")),
+        };
+        ui.tree.set_content(field_id, field);
         // The cover is the one picture that may go past SDR white on an HDR display (a gain-map
         // JPEG's highlights); the field made from it, and every other image, stay SDR.
         let ic =
@@ -379,7 +461,10 @@ impl NowPlaying {
         // Artwork breathes: smaller while held (0.25 s). It follows the user's intent alone, so
         // no path between songs (next, repeat one, a list wrapping, a reopen) can dip it.
         let target = if f.opened && f.wants_play { 1.0 } else { ART_HELD };
-        if (ui.tree.prop(cover, Prop::Scale) - target).abs() > 0.001 && !ui.tree.is_animating(cover, Prop::Scale) {
+        if (self.scale_target - target).abs() > 0.001
+            || (ui.tree.prop(cover, Prop::Scale) - target).abs() > 0.001 && !ui.tree.is_animating(cover, Prop::Scale)
+        {
+            self.scale_target = target;
             ui.tree.animate(cover, Prop::Scale, target, 0.25, Ease::Linear, now);
         }
     }
