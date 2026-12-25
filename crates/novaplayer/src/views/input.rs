@@ -87,6 +87,8 @@ fn handle_event(p: &mut Player, ui: &mut Ui, ev: Event) {
                 }
             } else if ui.tree.is_descendant(id, p.id("words-block")) {
                 p.views(|v, _| crate::views::menus::copy::open_words_menu(v, ui, x, y));
+            } else if p.doc.get("info-loc.row").is_some_and(|loc| ui.tree.is_descendant(id, loc)) {
+                p.views(|v, m| crate::views::menus::copy::open_location_menu(v, ui, m, x, y));
             } else if let Some(g) = lyric_group(p, ui, id) {
                 p.views(|v, _| crate::views::menus::copy::open_lyric_menu(v, ui, g, x, y));
             } else if id == p.id("cover") && p.playback.opened {
@@ -231,10 +233,19 @@ fn handle_event(p: &mut Player, ui: &mut Ui, ev: Event) {
             Some(Command::DropTyped(key)) => {
                 p.views(|v, md| crate::views::menus::dropdown::open(v, ui, md, &key, &text))
             }
+            Some(Command::OnlineSongInput) => {
+                p.views(|v, _| crate::views::menus::playlist::sync_add_song_btn(v, ui, text.is_empty()));
+            }
             _ => {}
         },
         Event::Submit { id, action: Some(a), text } => match Command::of(&a, || None) {
             Some(Command::ListName) => finish_rename(p, ui, &text),
+            Some(Command::OnlineSongInput) => {
+                p.views(|v, _| close_menus(v, ui));
+                if !text.trim().is_empty() {
+                    p.add_online_song(ui, text);
+                }
+            }
             // Enter in a connection form connects.
             Some(Command::Form(_)) => {
                 if let Some(plugin) = form_plugin(p, ui, id) {

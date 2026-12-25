@@ -123,13 +123,18 @@ impl SidePanel {
         for (gi, g) in self.info.groups.iter().enumerate() {
             let Ok(gid) = doc.instantiate(ui, rows, None, "InfoGroup", &[], &format!("ig{gi}")) else { continue };
             for (ri, (label, value)) in g.iter().enumerate() {
+                let (comp, prefix) = if *label == "info.location" {
+                    ("InfoLocationRow", "info-loc".to_owned())
+                } else {
+                    ("InfoRow", format!("ig{gi}.{ri}"))
+                };
                 let _ = doc.instantiate(
                     ui,
                     gid,
                     None,
-                    "InfoRow",
+                    comp,
                     &[Val::Key((*label).into()), Val::Str(value.clone())],
-                    &format!("ig{gi}.{ri}"),
+                    &prefix,
                 );
             }
             self.info.rows.push(gid);

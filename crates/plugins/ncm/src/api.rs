@@ -346,6 +346,53 @@ impl Client {
     pub fn logout(&self, token: &str) {
         let _ = self.call("logout", Value::Obj(BTreeMap::new()), Some(token));
     }
+
+    /// Fetch a single song's details (v3/song/detail).
+    pub fn song(&self, id: u64, token: Option<&str>) -> Result<Song, String> {
+        let data =
+            json::obj(vec![("c", Value::str(format!("[{{\"id\":{id}}}]"))), ("ids", Value::str(format!("[{id}]")))]);
+        let a = self.call("v3/song/detail", data, token)?;
+        a.body
+            .get("songs")
+            .and_then(Value::as_array)
+            .and_then(|list| list.iter().find_map(|t| song_of(t).filter(|s| s.id == id && !s.title.is_empty())))
+            .ok_or_else(|| kit::pipe::tr("未找到该歌曲", "Song not found").into())
+    }
+
+    /// Add (`add == true`) or remove (`add == false`) songs on a playlist.
+    pub fn edit_playlist(&self, pid: u64, ids: &[u64], add: bool, token: &str) -> Result<(), String> {
+        let op = if add { "add" } else { "del" };
+        let data = playlist_edit_data(op, pid, ids);
+        let a = self.call("playlist/manipulate/tracks", data, Some(token))?;
+        check_playlist_edit(&a.body, add)
+    }
+}
+
+pub(crate) fn playlist_edit_data(op: &str, pid: u64, ids: &[u64]) -> Value {
+    let ids_csv = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+    json::obj(vec![
+        ("op", Value::str(op)),
+        ("pid", Value::str(pid.to_string())),
+        ("trackIds", Value::str(format!("[{ids_csv}]"))),
+        ("imme", Value::str("true")),
+    ])
+}
+
+pub(crate) fn check_playlist_edit(body: &Value, add: bool) -> Result<(), String> {
+    let top = body.get("code").and_then(Value::as_f64).map(|c| c as i64);
+    let inner = body.at(&["body", "code"]).and_then(Value::as_f64).map(|c| c as i64);
+    let (code, err_body) = match (top, inner) {
+        (Some(200), Some(c)) if c != 200 => (Some(c), body.get("body").unwrap_or(body)),
+        (Some(c), _) => (Some(c), body),
+        (None, Some(c)) => (Some(c), body.get("body").unwrap_or(body)),
+        (None, None) => (None, body),
+    };
+    match code {
+        Some(200) => Ok(()),
+        Some(301) => Err(kit::pipe::tr("登录已失效，请重新登录", "The sign-in has expired; connect again").into()),
+        Some(502) if add => Err(kit::pipe::tr("歌曲已在歌单中", "Already in the playlist").into()),
+        _ => Err(code_err(err_body, kit::pipe::tr("歌单修改失败", "Failed to update the playlist"))),
+    }
 }
 
 /// A playlist's song, for the host's list.
@@ -358,7 +405,7 @@ pub struct Song {
 }
 
 /// A song of playlist/detail's `tracks` or song/detail's `songs` (the same shape).
-fn song_of(t: &Value) -> Option<Song> {
+pub(crate) fn song_of(t: &Value) -> Option<Song> {
     let id = t.get("id").and_then(Value::as_u64)?;
     let artist = t
         .get("ar")
@@ -410,5 +457,40 @@ mod tests {
         assert!(is_trial(&entry(r#"{"start":30,"end":60}"#)));
         assert!(!is_trial(&entry("null")));
         assert!(!is_trial(&json::parse(r#"{"url":"http://x/a.mp3"}"#).unwrap()));
+    }
+
+    #[test]
+    fn playlist_edit_params_match_weapi_contract() {
+        let add = playlist_edit_data("add", 42, &[101, 202]);
+        assert_eq!(add.get("op").and_then(Value::as_str), Some("add"));
+        assert_eq!(add.get("pid").and_then(Value::as_str), Some("42"));
+        assert_eq!(add.get("trackIds").and_then(Value::as_str), Some("[101,202]"));
+        assert_eq!(add.get("imme").and_then(Value::as_str), Some("true"));
+
+        let del = playlist_edit_data("del", 9, &[7]);
+        assert_eq!(del.get("op").and_then(Value::as_str), Some("del"));
+        assert_eq!(del.get("pid").and_then(Value::as_str), Some("9"));
+        assert_eq!(del.get("trackIds").and_then(Value::as_str), Some("[7]"));
+        assert_eq!(del.get("imme").and_then(Value::as_str), Some("true"));
+    }
+
+    #[test]
+    fn playlist_edit_response_codes_are_handled() {
+        let ok = json::parse(r#"{"code":200}"#).unwrap();
+        assert!(check_playlist_edit(&ok, true).is_ok());
+
+        let nested_ok = json::parse(r#"{"code":200,"body":{"code":200}}"#).unwrap();
+        assert!(check_playlist_edit(&nested_ok, false).is_ok());
+
+        let expired = json::parse(r#"{"code":301}"#).unwrap();
+        let err = check_playlist_edit(&expired, true).unwrap_err();
+        assert!(err.contains("expired"), "unexpected error: {err}");
+
+        let nested_dup = json::parse(r#"{"code":200,"body":{"code":502}}"#).unwrap();
+        let dup_err = check_playlist_edit(&nested_dup, true).unwrap_err();
+        assert!(dup_err.contains("Already"), "unexpected error: {dup_err}");
+
+        let other = json::parse(r#"{"code":200,"body":{"code":403,"message":"forbidden"}}"#).unwrap();
+        assert_eq!(check_playlist_edit(&other, false).unwrap_err(), "forbidden");
     }
 }

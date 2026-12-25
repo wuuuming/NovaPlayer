@@ -56,6 +56,38 @@ pub fn query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
+/// Extract HTTP(S) URLs from a bare link or pasted share text, trimming surrounding
+/// punctuation and skipping nested URLs inside another URL's query string.
+pub fn extract_urls(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let next_https = rest.find("https://").map(|p| i + p);
+        let next_http = rest.find("http://").map(|p| i + p);
+        let Some(start) = next_https.into_iter().chain(next_http).min() else {
+            break;
+        };
+        let mut end = text.len();
+        for (off, ch) in text[start..].char_indices() {
+            if !ch.is_ascii()
+                || ch.is_ascii_whitespace()
+                || ch.is_ascii_control()
+                || matches!(ch, '<' | '>' | '"' | '\'' | '`')
+            {
+                end = start + off;
+                break;
+            }
+        }
+        let url = text[start..end].trim_end_matches(['.', ',', ';', '!', '?', ')', ']', '}']);
+        if !url.is_empty() {
+            out.push(url);
+        }
+        i = end.max(start + 1);
+    }
+    out
+}
+
 /// `application/x-www-form-urlencoded` for one value.
 pub fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -138,5 +170,21 @@ mod tests {
         assert!(!has_web_host("https://music.163.com.evil.test/?id=1", &["music.163.com"]));
         assert_eq!(query_param("https://music.163.com/#/playlist?id=1&x=2", "id"), Some("1"));
         assert_eq!(query_param("https://music.163.com/?notid=1", "id"), None);
+    }
+
+    #[test]
+    fn extract_urls_from_share_text() {
+        assert_eq!(
+            extract_urls("分享《歌名》https://music.163.com/song?id=123&userid=456 (@网易云音乐)"),
+            vec!["https://music.163.com/song?id=123&userid=456"]
+        );
+        assert_eq!(
+            extract_urls("（https://y.qq.com/n/yqq/song/0039MnYb0qxYhV.html）。"),
+            vec!["https://y.qq.com/n/yqq/song/0039MnYb0qxYhV.html"]
+        );
+        assert_eq!(
+            extract_urls("https://evil.test/?next=https://music.163.com/song?id=1"),
+            vec!["https://evil.test/?next=https://music.163.com/song?id=1"]
+        );
     }
 }

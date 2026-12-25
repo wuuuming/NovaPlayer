@@ -824,11 +824,25 @@ impl Drop for Player {
 }
 
 impl Player {
-    /// 复制: the playing song's words on the clipboard, with a toast saying so. A lyric group
-    /// is its lines with the layers shown under them (`layers_off` not); the lyrics, every
-    /// group so, a blank line between.
+    /// 复制: the playing song's words (or the info page song's location) on the clipboard, with a
+    /// toast saying so. A lyric group is its lines with the layers shown under them (`layers_off`
+    /// not); the lyrics, every group so, a blank line between.
     pub fn copy(&mut self, ui: &mut Ui, what: command::CopyWhat) {
         use command::CopyWhat as C;
+        if what == C::Location {
+            let text = self
+                .side_panel
+                .info_of
+                .as_ref()
+                .or_else(|| self.lists.playing().current())
+                .map(|s| s.path.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !text.trim().is_empty() {
+                ui.write_clipboard(text);
+                self.toast(ui, ui.t("toast.copied", &[]));
+            }
+            return;
+        }
         let Some(t) = self.now_playing.track.as_ref() else { return };
         let group = |g: &crate::library::Group| {
             let mut out = g.lines.join("\n");
@@ -846,6 +860,7 @@ impl Player {
             C::Artist => t.artist.clone(),
             C::Album => t.album.clone(),
             C::TitleArtist => format!("{} - {}", t.title, t.artist),
+            C::Location => unreachable!(),
             C::Line(g) => lyrics.as_ref().and_then(|l| l.groups.get(g)).map(group).unwrap_or_default(),
             C::Lyrics => lyrics
                 .as_ref()
@@ -857,5 +872,11 @@ impl Player {
         }
         ui.write_clipboard(text);
         self.toast(ui, ui.t("toast.copied", &[]));
+    }
+
+    /// Asks the song's plugin for a clean shareable link (`share`) and copies it to the clipboard.
+    pub fn share_song(&mut self, ui: &mut Ui, path: std::path::PathBuf) {
+        let task = ui.spawn_waiting(move |_| crate::plugins::client::share(&path), |r| Landed(Job::Shared(r)));
+        self.tasks.hold(Some(task));
     }
 }

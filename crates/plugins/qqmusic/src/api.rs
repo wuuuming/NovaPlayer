@@ -13,6 +13,13 @@ const UA: &str =
 
 pub use crate::credential::Credential;
 
+/// Identifier extracted from a QQ Music song link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SongRef {
+    Mid(String),
+    Id(u64),
+}
+
 /// A playlist's song, for the host's list.
 pub struct Song {
     pub mid: String,
@@ -336,5 +343,246 @@ impl Client {
 
     pub fn logout(&self, cred: &Credential) {
         let _ = self.musicu("music.login.LoginServer", "Logout", Value::Obj(Default::default()), Some(cred), &[]);
+    }
+
+    /// Fetch a single track's metadata (music.trackInfo.UniformRuleCtrl/CgiGetTrackInfo).
+    pub fn track_info(&self, song_ref: &SongRef, cred: Option<&Credential>) -> Result<Song, String> {
+        let param = track_info_param(song_ref);
+        let data = self.musicu("music.trackInfo.UniformRuleCtrl", "CgiGetTrackInfo", param, cred, &[])?;
+        let t = data
+            .get("tracks")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .ok_or_else(|| kit::pipe::tr("未找到该歌曲", "Song not found").to_string())?;
+        song_of_track(t).ok_or_else(|| kit::pipe::tr("未找到该歌曲", "Song not found").to_string())
+    }
+
+    /// Resolve missing `(disstid, dirId)` from `GetPlaylistByUin`:
+    /// - when `dirid == 0` (web link): look up the user's created playlist `dirId` for `diss`;
+    /// - when `diss == 0` (e.g. `qqmusic:fav`, `dirId == 201`): look up its `tid`/`dissid` if present.
+    fn resolve_playlist_ids(&self, diss: u64, dirid: u64, cred: &Credential) -> Result<(u64, u64), String> {
+        if diss != 0 && dirid != 0 {
+            return Ok((diss, dirid));
+        }
+        let created = self.musicu(
+            "music.musicasset.PlaylistBaseRead",
+            "GetPlaylistByUin",
+            json::obj(vec![("uin", Value::str(cred.musicid.to_string()))]),
+            Some(cred),
+            &[],
+        )?;
+        let mut entries = created.get("v_playlist").and_then(Value::as_array).into_iter().flatten();
+        if dirid == 0 {
+            let dir = entries
+                .find_map(|p| {
+                    let d =
+                        p.get("dissid").or_else(|| p.get("tid")).and_then(Value::as_num_loose).unwrap_or(0.0) as u64;
+                    let dir =
+                        p.get("dirId").or_else(|| p.get("dirid")).and_then(Value::as_num_loose).unwrap_or(0.0) as u64;
+                    (d == diss && dir != 0).then_some(dir)
+                })
+                .ok_or_else(|| kit::pipe::tr("只能修改自己创建的歌单", "Only your own playlists can be edited"))?;
+            return Ok((diss, dir));
+        }
+        let resolved_diss = entries
+            .find_map(|p| {
+                let d = p.get("dissid").or_else(|| p.get("tid")).and_then(Value::as_num_loose).unwrap_or(0.0) as u64;
+                let dir = p.get("dirId").or_else(|| p.get("dirid")).and_then(Value::as_num_loose).unwrap_or(0.0) as u64;
+                (dir == dirid && d != 0).then_some(d)
+            })
+            .unwrap_or(0);
+        Ok((resolved_diss, dirid))
+    }
+
+    /// Convert song `mid`s to `(songId, songType)` pairs via CgiGetTrackInfo.
+    fn track_write_infos(&self, mids: &[String], cred: Option<&Credential>) -> Result<Vec<(u64, u64)>, String> {
+        let mut by_mid = std::collections::HashMap::new();
+        for batch in mids.chunks(100) {
+            let n = batch.len();
+            let param = json::obj(vec![
+                ("ctx", Value::Num(0.0)),
+                ("client", Value::Num(1.0)),
+                ("types", Value::Arr(vec![Value::Num(0.0); n])),
+                ("modify_stamp", Value::Arr(vec![Value::Num(0.0); n])),
+                ("mids", Value::Arr(batch.iter().map(|m| Value::str(m.clone())).collect())),
+            ]);
+            let data = self.musicu("music.trackInfo.UniformRuleCtrl", "CgiGetTrackInfo", param, cred, &[])?;
+            for t in data.get("tracks").and_then(Value::as_array).into_iter().flatten() {
+                let Some(mid) = t.get("mid").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(id) = t.get("id").and_then(Value::as_num_loose).map(|v| v as u64).filter(|&id| id > 0) else {
+                    continue;
+                };
+                let song_type = t.get("type").and_then(Value::as_num_loose).map(|v| v as u64).unwrap_or(0);
+                by_mid.insert(mid.to_owned(), (id, song_type));
+            }
+        }
+        let mut out = Vec::with_capacity(mids.len());
+        for mid in mids {
+            let Some(&info) = by_mid.get(mid) else {
+                return Err(kit::pipe::tr("未找到该歌曲", "Song not found").into());
+            };
+            out.push(info);
+        }
+        Ok(out)
+    }
+
+    /// Add (`add == true`) or remove (`add == false`) songs on one of the user's own playlists.
+    pub fn edit_playlist(
+        &self,
+        diss: u64,
+        dirid: u64,
+        mids: &[String],
+        add: bool,
+        cred: &Credential,
+    ) -> Result<(), String> {
+        let (diss, dirid) = self.resolve_playlist_ids(diss, dirid, cred)?;
+        let songs = self.track_write_infos(mids, Some(cred))?;
+        let method = if add { "AddSonglist" } else { "DelSonglist" };
+        let param = edit_playlist_param(dirid, diss, &songs);
+        let data = self.musicu("music.musicasset.PlaylistDetailWrite", method, param, Some(cred), &[])?;
+        check_playlist_write_data(&data)
+    }
+}
+
+pub(crate) fn track_info_param(song_ref: &SongRef) -> Value {
+    let mut param = vec![
+        ("ctx", Value::Num(0.0)),
+        ("client", Value::Num(1.0)),
+        ("types", Value::Arr(vec![Value::Num(0.0)])),
+        ("modify_stamp", Value::Arr(vec![Value::Num(0.0)])),
+    ];
+    match song_ref {
+        SongRef::Mid(mid) => param.push(("mids", Value::Arr(vec![Value::str(mid.clone())]))),
+        SongRef::Id(id) => param.push(("ids", Value::Arr(vec![Value::Num(*id as f64)]))),
+    }
+    json::obj(param)
+}
+
+pub(crate) fn song_of_track(t: &Value) -> Option<Song> {
+    let mid = t.get("mid").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_owned();
+    let media_mid =
+        t.at(&["file", "media_mid"]).and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&mid).to_owned();
+    let artist = t
+        .get("singer")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|x| x.get("name").and_then(Value::as_str)).collect::<Vec<_>>().join("/"))
+        .unwrap_or_default();
+    let status = t.get("status").and_then(Value::as_num_loose).unwrap_or(0.0) as u64;
+    Some(Song {
+        mid,
+        media_mid,
+        title: t.get("title").or_else(|| t.get("name")).and_then(Value::as_str).unwrap_or("").to_owned(),
+        artist,
+        album: t.at(&["album", "name"]).and_then(Value::as_str).unwrap_or("").to_owned(),
+        duration: t.get("interval").and_then(Value::as_num_loose),
+        playable: status == 0,
+    })
+}
+
+pub(crate) fn edit_playlist_param(dirid: u64, diss: u64, songs: &[(u64, u64)]) -> Value {
+    let mut fields = vec![
+        ("dirId", Value::Num(dirid as f64)),
+        ("bFmtUtf8", Value::Bool(true)),
+        (
+            "v_songInfo",
+            Value::Arr(
+                songs
+                    .iter()
+                    .map(|&(id, song_type)| {
+                        json::obj(vec![("songId", Value::Num(id as f64)), ("songType", Value::Num(song_type as f64))])
+                    })
+                    .collect(),
+            ),
+        ),
+    ];
+    if diss != 0 {
+        fields.push(("tid", Value::Num(diss as f64)));
+    }
+    json::obj(fields)
+}
+
+pub(crate) fn check_playlist_write_data(data: &Value) -> Result<(), String> {
+    for key in ["retcode", "code"] {
+        if let Some(c) = data.get(key).and_then(Value::as_num_loose).map(|n| n as i64) {
+            if c != 0 {
+                let msg = data.get("msg").or_else(|| data.get("message")).and_then(Value::as_str).unwrap_or("");
+                return if msg.is_empty() {
+                    Err(format!("{} ({c})", kit::pipe::tr("歌单修改失败", "Failed to update the playlist")))
+                } else {
+                    Err(msg.to_owned())
+                };
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_info_param_uses_mids_or_ids() {
+        let by_mid = track_info_param(&SongRef::Mid("0039MnYb0qxYhV".into()));
+        assert_eq!(
+            by_mid.get("mids").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str),
+            Some("0039MnYb0qxYhV")
+        );
+        assert!(by_mid.get("ids").is_none());
+
+        let by_id = track_info_param(&SongRef::Id(97773));
+        assert_eq!(
+            by_id.get("ids").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_num_loose),
+            Some(97773.0)
+        );
+        assert!(by_id.get("mids").is_none());
+    }
+
+    #[test]
+    fn song_of_track_falls_back_media_mid_to_mid() {
+        let v = json::parse(r#"{"mid":"001ABC","title":"Song","singer":[{"name":"A"},{"name":"B"}],"album":{"name":"Al"},"interval":215}"#).unwrap();
+        let s = song_of_track(&v).unwrap();
+        assert_eq!(s.mid, "001ABC");
+        assert_eq!(s.media_mid, "001ABC");
+        assert_eq!(s.title, "Song");
+        assert_eq!(s.artist, "A/B");
+        assert_eq!(s.album, "Al");
+        assert_eq!(s.duration, Some(215.0));
+
+        let v2 = json::parse(r#"{"mid":"001ABC","file":{"media_mid":"002DEF"},"name":"Song2"}"#).unwrap();
+        let s2 = song_of_track(&v2).unwrap();
+        assert_eq!(s2.media_mid, "002DEF");
+        assert_eq!(s2.title, "Song2");
+    }
+
+    #[test]
+    fn edit_playlist_param_matches_musicu_contract() {
+        let p = edit_playlist_param(201, 12345, &[(11, 0), (22, 3)]);
+        assert_eq!(p.get("dirId").and_then(Value::as_num_loose), Some(201.0));
+        assert_eq!(p.get("bFmtUtf8").and_then(Value::as_bool), Some(true));
+        assert_eq!(p.get("tid").and_then(Value::as_num_loose), Some(12345.0));
+        let infos = p.get("v_songInfo").and_then(Value::as_array).unwrap();
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].get("songId").and_then(Value::as_num_loose), Some(11.0));
+        assert_eq!(infos[0].get("songType").and_then(Value::as_num_loose), Some(0.0));
+        assert_eq!(infos[1].get("songId").and_then(Value::as_num_loose), Some(22.0));
+        assert_eq!(infos[1].get("songType").and_then(Value::as_num_loose), Some(3.0));
+
+        let fav = edit_playlist_param(201, 0, &[(11, 0)]);
+        assert_eq!(fav.get("dirId").and_then(Value::as_num_loose), Some(201.0));
+        assert!(fav.get("tid").is_none());
+    }
+
+    #[test]
+    fn check_playlist_write_data_rejects_nonzero_codes() {
+        assert!(check_playlist_write_data(&json::parse(r#"{}"#).unwrap()).is_ok());
+        assert!(check_playlist_write_data(&json::parse(r#"{"retcode":0,"code":0}"#).unwrap()).is_ok());
+        assert!(check_playlist_write_data(&json::parse(r#"{"retcode":100}"#).unwrap()).is_err());
+        assert_eq!(
+            check_playlist_write_data(&json::parse(r#"{"code":500,"msg":"denied"}"#).unwrap()).unwrap_err(),
+            "denied"
+        );
     }
 }

@@ -26,6 +26,12 @@ static DECODERS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 static SCHEMES: Mutex<Option<Schemes>> = Mutex::new(None);
 /// Immutable snapshot of plugins that declared `provides.play_events`.
 static PLAY_EVENTS: Mutex<Option<Arc<[String]>>> = Mutex::new(None);
+/// Immutable snapshot of plugins that declared `provides.source.share`.
+static SHARE: Mutex<Option<Arc<[String]>>> = Mutex::new(None);
+/// Immutable snapshot of plugins that declared `provides.source.song_links`.
+static SONG_LINKS: Mutex<Option<Arc<[String]>>> = Mutex::new(None);
+/// Immutable snapshot of plugins that declared `provides.source.playlist_edit`.
+static PLAYLIST_EDIT: Mutex<Option<Arc<[String]>>> = Mutex::new(None);
 
 fn empty_schemes() -> Arc<[(String, String)]> {
     static EMPTY: OnceLock<Arc<[(String, String)]>> = OnceLock::new();
@@ -44,6 +50,9 @@ pub fn sync(reg: &crate::plugins::registry::Registry) {
     let mut dec = Vec::new();
     let mut sch = Vec::new();
     let mut events = Vec::new();
+    let mut share = Vec::new();
+    let mut song_links = Vec::new();
+    let mut playlist_edit = Vec::new();
     for p in &reg.list {
         let id = p.id();
         match (&p.manifest, &p.state) {
@@ -60,6 +69,15 @@ pub fn sync(reg: &crate::plugins::registry::Registry) {
                 if m.provides.play_events {
                     events.push(id.clone());
                 }
+                if m.provides.share {
+                    share.push(id.clone());
+                }
+                if m.provides.song_links {
+                    song_links.push(id.clone());
+                }
+                if m.provides.playlist_edit {
+                    playlist_edit.push(id.clone());
+                }
             }
             _ => h.unregister(&id),
         }
@@ -67,11 +85,46 @@ pub fn sync(reg: &crate::plugins::registry::Registry) {
     *DECODERS.locked() = dec;
     *SCHEMES.locked() = Some(Arc::from(sch));
     *PLAY_EVENTS.locked() = Some(Arc::from(events));
+    *SHARE.locked() = Some(Arc::from(share));
+    *SONG_LINKS.locked() = Some(Arc::from(song_links));
+    *PLAYLIST_EDIT.locked() = Some(Arc::from(playlist_edit));
 }
 
 /// Whether enabled plugin `id` declared `provides.play_events`.
 pub fn wants_play_events(id: &str) -> bool {
     let list = PLAY_EVENTS.locked().clone();
+    list.is_some_and(|l| l.iter().any(|p| p == id))
+}
+
+/// Whether enabled plugin `id` declared `provides.source.share`.
+pub fn can_share(id: &str) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if TEST_SHARE.locked().iter().any(|p| p == id) {
+        return true;
+    }
+    let list = SHARE.locked().clone();
+    list.is_some_and(|l| l.iter().any(|p| p == id))
+}
+
+/// Whether enabled plugin `id` declared `provides.source.song_links`.
+#[allow(dead_code)]
+pub fn can_parse_song_links(id: &str) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if TEST_SONG_LINKS.locked().iter().any(|p| p == id) {
+        return true;
+    }
+    let list = SONG_LINKS.locked().clone();
+    list.is_some_and(|l| l.iter().any(|p| p == id))
+}
+
+/// Whether enabled plugin `id` declared `provides.source.playlist_edit`.
+#[allow(dead_code)]
+pub fn can_edit_playlist(id: &str) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if TEST_PLAYLIST_EDIT.locked().iter().any(|p| p == id) {
+        return true;
+    }
+    let list = PLAYLIST_EDIT.locked().clone();
     list.is_some_and(|l| l.iter().any(|p| p == id))
 }
 
@@ -108,12 +161,44 @@ pub fn resolver_for(scheme: &str) -> Option<String> {
 /// Schemes the tests register by hand: kept apart from `sync`, which other tests run.
 #[cfg(any(test, feature = "test-support"))]
 static TEST_SCHEMES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+#[cfg(any(test, feature = "test-support"))]
+static TEST_SHARE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+#[cfg(any(test, feature = "test-support"))]
+static TEST_SONG_LINKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+#[cfg(any(test, feature = "test-support"))]
+static TEST_PLAYLIST_EDIT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn add_scheme_for_test(scheme: &str, id: &str) {
     let mut s = TEST_SCHEMES.locked();
     if !s.iter().any(|(a, _)| a == scheme) {
         s.push((scheme.to_owned(), id.to_owned()));
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn add_share_for_test(id: &str) {
+    let mut s = TEST_SHARE.locked();
+    if !s.iter().any(|a| a == id) {
+        s.push(id.to_owned());
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[allow(dead_code)]
+pub fn add_song_links_for_test(id: &str) {
+    let mut s = TEST_SONG_LINKS.locked();
+    if !s.iter().any(|a| a == id) {
+        s.push(id.to_owned());
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[allow(dead_code)]
+pub fn add_playlist_edit_for_test(id: &str) {
+    let mut s = TEST_PLAYLIST_EDIT.locked();
+    if !s.iter().any(|a| a == id) {
+        s.push(id.to_owned());
     }
 }
 

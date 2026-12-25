@@ -608,16 +608,26 @@ fn index() -> &'static Index {
 /// A song's queue row (a worker's): from its record, else its album's picture (`album`: the
 /// album its row's words name, when they are read already), else its file read. An online
 /// song's: its kept thumbnail (prefetched, or its face's), else its face asked of its plugin.
+#[cfg(feature = "test-support")]
 pub fn row(path: &Path, album: Option<&str>) -> Row {
+    row_for(path, album, false)
+}
+
+/// Like [`row`], and when `need_tags` is true for an online song, returns the plugin metadata
+/// tags even if a thumbnail is already kept.
+pub fn row_for(path: &Path, album: Option<&str>, need_tags: bool) -> Row {
     if crate::plugins::client::parse(path).is_some() {
-        if let Some(t) = crate::plugins::client::kept_thumb(path) {
-            return (None, Some(t));
+        let kept = crate::plugins::client::kept_thumb(path);
+        if !need_tags {
+            if let Some(t) = kept {
+                return (None, Some(t));
+            }
         }
         let song = Song::new(path.to_path_buf());
-        let thumb = crate::plugins::client::track_info(&song, false)
-            .and_then(|f| f.cover)
-            .and_then(|b| library::thumb(&b, THUMB_SIDE as u32));
-        return (None, thumb);
+        let info = crate::plugins::client::track_info(&song, false);
+        let tags = need_tags.then(|| info.as_ref().map(|f| f.tags.clone())).flatten();
+        let thumb = kept.or_else(|| info.and_then(|f| f.cover).and_then(|b| library::thumb(&b, THUMB_SIDE as u32)));
+        return (tags, thumb);
     }
     index().row(path, album)
 }

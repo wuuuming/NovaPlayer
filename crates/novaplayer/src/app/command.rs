@@ -24,6 +24,8 @@ pub enum CopyWhat {
     Album,
     /// `title - artist`.
     TitleArtist,
+    /// The info page song's path or URI.
+    Location,
     /// A lyric group: its lines and the layers shown under them.
     Line(usize),
     /// Every group so.
@@ -86,6 +88,10 @@ pub enum Command {
     RemoveSel,
     /// The row's song on the info page.
     RowInfo(usize),
+    /// Copies a clean shareable link for the queue row's song.
+    ShareRow(usize),
+    /// Copies a clean shareable link for the song shown on the info page.
+    ShareInfo,
     /// A lyric line (its group): playback goes to it.
     Lyric(usize),
     /// The song's words' menu: 复制 › opens what to copy beside it (`copy-pick`).
@@ -107,6 +113,10 @@ pub enum Command {
     AddTo(u32),
     New,
     Rename,
+    /// Opens the inline add-online-song input inside the playlist menu.
+    AddOnlineSong,
+    /// The inline paste / clear button inside the add-online-song box.
+    AddOnlineSongBtn,
     ImportLink,
     Import,
     Export,
@@ -186,6 +196,8 @@ pub enum Command {
     DropTyped(String),
     /// The playlist flyout's name box.
     ListName,
+    /// The playlist flyout's add-online-song box.
+    OnlineSongInput,
 }
 
 fn num<T: FromStr>(s: &str) -> Option<T> {
@@ -265,6 +277,8 @@ impl Command {
             }
             "remove-sel" => RemoveSel,
             "row-info" => RowInfo(at(tag())?),
+            "share-row" => ShareRow(at(tag())?),
+            "share-info" => ShareInfo,
             "lyric" => Lyric(at(tag())?),
             "copy-pick" => CopyPick,
             "copy" => Copy(match arg.split_once(':') {
@@ -274,6 +288,7 @@ impl Command {
                     "artist" => CopyWhat::Artist,
                     "album" => CopyWhat::Album,
                     "title-artist" => CopyWhat::TitleArtist,
+                    "location" => CopyWhat::Location,
                     "lyrics" => CopyWhat::Lyrics,
                     _ => return None,
                 },
@@ -292,6 +307,8 @@ impl Command {
             "add-to" => AddTo(num(arg)?),
             "new" => New,
             "rename" => Rename,
+            "add-online-song" => AddOnlineSong,
+            "add-online-song-btn" => AddOnlineSongBtn,
             "import-link" => ImportLink,
             "import" => Import,
             "export" => Export,
@@ -368,6 +385,7 @@ impl Command {
             "form" => Form(num(arg)?),
             "drop-typed" if !arg.is_empty() => DropTyped(s()),
             "list-name" => ListName,
+            "online-song-input" => OnlineSongInput,
             _ => return None,
         })
     }
@@ -386,6 +404,9 @@ impl Command {
                 | Delete(_)
                 | Rename
                 | New
+                | AddOnlineSong
+                | AddOnlineSongBtn
+                | OnlineSongInput
                 | OutSys(_)
                 | OutDop(_)
                 | Route(_)
@@ -448,6 +469,8 @@ impl fmt::Display for Command {
             OptionMenu => f.write_str("option-menu"),
             New => f.write_str("new"),
             Rename => f.write_str("rename"),
+            AddOnlineSong => f.write_str("add-online-song"),
+            AddOnlineSongBtn => f.write_str("add-online-song-btn"),
             ImportLink => f.write_str("import-link"),
             Import => f.write_str("import"),
             Export => f.write_str("export"),
@@ -466,6 +489,7 @@ impl fmt::Display for Command {
             CoverRestore => f.write_str("cover-restore"),
             Search => f.write_str("search"),
             ListName => f.write_str("list-name"),
+            OnlineSongInput => f.write_str("online-song-input"),
             SeekBy(s) => write!(f, "seek-by:{s}"),
             VolumeBy(v) => write!(f, "volume-by:{v}"),
             Layer(l) => write!(f, "layer:{l}"),
@@ -494,6 +518,8 @@ impl fmt::Display for Command {
             }
             RemoveSel => f.write_str("remove-sel"),
             RowInfo(k) => write!(f, "row-info:{k}"),
+            ShareRow(k) => write!(f, "share-row:{k}"),
+            ShareInfo => f.write_str("share-info"),
             Lyric(k) => write!(f, "lyric:{k}"),
             CopyPick => f.write_str("copy-pick"),
             Copy(c) => match c {
@@ -501,6 +527,7 @@ impl fmt::Display for Command {
                 CopyWhat::Artist => f.write_str("copy:artist"),
                 CopyWhat::Album => f.write_str("copy:album"),
                 CopyWhat::TitleArtist => f.write_str("copy:title-artist"),
+                CopyWhat::Location => f.write_str("copy:location"),
                 CopyWhat::Line(g) => write!(f, "copy:line:{g}"),
                 CopyWhat::Lyrics => f.write_str("copy:lyrics"),
             },
@@ -639,10 +666,7 @@ pub fn run(p: &mut Player, ui: &mut Ui, c: Command) {
             p.lists.shown_list.move_to(pos, 0);
             p.schedule_save();
         }
-        C::Remove(pos) => {
-            p.lists.shown_list.remove(pos);
-            p.schedule_save();
-        }
+        C::Remove(pos) => p.remove_row(ui, pos),
         C::RowPick(pos, mv) => p.views(|v, m| crate::views::menus::row::open_pick(v, ui, m, Some(pos), mv)),
         C::Select => {
             let on = !p.side_panel.selecting();
@@ -670,6 +694,18 @@ pub fn run(p: &mut Player, ui: &mut Ui, c: Command) {
         C::AddRow(pos, to) => p.put_row(ui, pos, to, false),
         C::MoveRow(pos, to) => p.put_row(ui, pos, to, true),
         C::RowInfo(pos) => p.row_info(ui, pos),
+        C::ShareRow(pos) => {
+            if let Some(path) = p.lists.shown_list.song_at(pos).map(|s| s.path.clone()) {
+                p.share_song(ui, path);
+            }
+        }
+        C::ShareInfo => {
+            if let Some(path) =
+                p.side_panel.info_of.as_ref().or_else(|| p.lists.playing().current()).map(|s| s.path.clone())
+            {
+                p.share_song(ui, path);
+            }
+        }
         C::RowArtist(pos) | C::RowAlbum(pos) => {
             if let Some(s) = p.lists.shown_list.song_at(pos) {
                 let n = if matches!(c, C::RowArtist(_)) {
@@ -734,6 +770,18 @@ pub fn run(p: &mut Player, ui: &mut Ui, c: Command) {
         C::Rename => {
             let id = p.lists.shown_list.id;
             p.views(|v, m| open_playlist_menu(v, ui, m, id));
+        }
+        C::AddOnlineSong => p.views(|v, m| open_playlist_menu_add_song(v, ui, m)),
+        C::AddOnlineSongBtn => {
+            if let Some(edit) = p.doc.get("m-aos.edit") {
+                if ui.edit_text(edit).is_empty() {
+                    ui.read_clipboard(Answer::PasteOnlineSong);
+                } else {
+                    ui.set_edit_text(edit, "");
+                    p.views(|v, _| crate::views::menus::playlist::sync_add_song_btn(v, ui, true));
+                    ui.set_focus(Some(edit));
+                }
+            }
         }
         C::ImportLink => ui.read_clipboard(Answer::ImportLink),
         C::Import => {
@@ -978,7 +1026,7 @@ pub fn run(p: &mut Player, ui: &mut Ui, c: Command) {
             }
         }
         // Fields name these for their events (`views::input`); a press does not.
-        C::AddTo(_) | C::Search | C::Form(_) | C::DropTyped(_) | C::ListName => {}
+        C::AddTo(_) | C::Search | C::Form(_) | C::DropTyped(_) | C::ListName | C::OnlineSongInput => {}
     }
 }
 
@@ -1075,12 +1123,23 @@ pub(crate) fn answered(p: &mut Player, ui: &mut Ui, a: Answer) {
         Answer::Cover { song, image: Some(image) } => p.set_chosen_cover(ui, *song, image),
         Answer::ImportLink(Some(text)) => p.import_link(ui, text.trim().to_owned()),
         Answer::MenuLink(text) => p.views(|v, m| crate::views::menus::playlist::show_link(v, ui, m, text.as_deref())),
+        Answer::PasteOnlineSong(Some(text)) => {
+            if let Some(edit) = p.doc.get("m-aos.edit") {
+                let trimmed = text.trim().to_owned();
+                if !trimmed.is_empty() {
+                    ui.set_edit_text(edit, &trimmed);
+                    p.views(|v, _| crate::views::menus::playlist::sync_add_song_btn(v, ui, false));
+                }
+                ui.set_focus(Some(edit));
+            }
+        }
         // Cancelled, or nothing to read.
         Answer::Export { path: None, .. }
         | Answer::PluginPackage(None)
         | Answer::LyricStyle(None)
         | Answer::Cover { image: None, .. }
-        | Answer::ImportLink(None) => {}
+        | Answer::ImportLink(None)
+        | Answer::PasteOnlineSong(None) => {}
     }
 }
 
@@ -1143,12 +1202,15 @@ mod tests {
             MoveSel(None),
             RemoveSel,
             RowInfo(3),
+            ShareRow(3),
+            ShareInfo,
             Lyric(4),
             CopyPick,
             Copy(CopyWhat::Title),
             Copy(CopyWhat::Artist),
             Copy(CopyWhat::Album),
             Copy(CopyWhat::TitleArtist),
+            Copy(CopyWhat::Location),
             Copy(CopyWhat::Line(3)),
             Copy(CopyWhat::Lyrics),
             PlaylistMenu,
@@ -1162,6 +1224,8 @@ mod tests {
             AddTo(2),
             New,
             Rename,
+            AddOnlineSong,
+            AddOnlineSongBtn,
             ImportLink,
             Import,
             Export,
@@ -1210,6 +1274,7 @@ mod tests {
             Form(2),
             DropTyped("font".into()),
             ListName,
+            OnlineSongInput,
         ];
         for c in &all {
             match c {
@@ -1251,6 +1316,8 @@ mod tests {
                 | MoveSel(_)
                 | RemoveSel
                 | RowInfo(_)
+                | ShareRow(_)
+                | ShareInfo
                 | Lyric(_)
                 | CopyPick
                 | Copy(_)
@@ -1265,6 +1332,8 @@ mod tests {
                 | AddTo(_)
                 | New
                 | Rename
+                | AddOnlineSong
+                | AddOnlineSongBtn
                 | ImportLink
                 | Import
                 | Export
@@ -1302,7 +1371,8 @@ mod tests {
                 | Search
                 | Form(_)
                 | DropTyped(_)
-                | ListName => {}
+                | ListName
+                | OnlineSongInput => {}
             }
             let text = c.to_string();
             assert_eq!(text.parse::<Command>().as_ref(), Ok(c), "{text}");

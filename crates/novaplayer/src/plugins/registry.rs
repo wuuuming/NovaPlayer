@@ -31,6 +31,12 @@ pub struct Provides {
     pub schemes: Vec<String>,
     /// Link schemes / hosts it turns into an M3U8 playlist (`playlist`).
     pub links: Vec<String>,
+    /// The source returns clean shareable links for its songs (`source.share`).
+    pub share: bool,
+    /// The source resolves a song link or share text into a single song (`source.song_links`).
+    pub song_links: bool,
+    /// The source supports adding and removing songs in its playlists (`source.playlist_edit`).
+    pub playlist_edit: bool,
     /// The source can be connected to an account or a server (`source.connect`): the player
     /// draws the panel and keeps the credential in its vault.
     pub connect: Option<Connect>,
@@ -147,6 +153,15 @@ impl Plugin {
         }
         if !p.links.is_empty() {
             s.push(novaui::i18n::t("plugin.does.links", &[]));
+        }
+        if p.share {
+            s.push(novaui::i18n::t("plugin.does.share", &[]));
+        }
+        if p.song_links {
+            s.push(novaui::i18n::t("plugin.does.song-links", &[]));
+        }
+        if p.playlist_edit {
+            s.push(novaui::i18n::t("plugin.does.playlist-edit", &[]));
         }
         if let Some((_, n)) = &p.option {
             s.push(novaui::i18n::t("plugin.does.option", &[("what", n)]));
@@ -1089,6 +1104,9 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
         play_events: p.and_then(|p| p.get("play_events")).and_then(json::Value::as_bool).unwrap_or(false),
         schemes: list(src.and_then(|s| s.get("schemes"))).into_iter().map(|s| s.to_ascii_lowercase()).collect(),
         links: list(src.and_then(|s| s.get("links"))),
+        share: src.and_then(|s| s.get("share")).and_then(json::Value::as_bool).unwrap_or(false),
+        song_links: src.and_then(|s| s.get("song_links")).and_then(json::Value::as_bool).unwrap_or(false),
+        playlist_edit: src.and_then(|s| s.get("playlist_edit")).and_then(json::Value::as_bool).unwrap_or(false),
         connect,
         lists: src.and_then(|s| s.get("lists")).and_then(json::Value::as_bool).unwrap_or(false),
         option: src.and_then(|s| s.get("option")).and_then(|o| {
@@ -1137,6 +1155,7 @@ mod tests {
                 r#"{{ "id": "{id}", "name": "示例 \u63d2\u4ef6", "api": {api}, "exec": "run.exe",
                      "provides": {{ "decode": {{ "ext": [".XYZ", "abc"] }}, "metadata": true,
                                     "source": {{ "schemes": ["Demo"], "links": ["https"],
+                                                 "share": true, "song_links": true, "playlist_edit": true,
                                                  "connect": {{ "flows": ["qr", "form"], "fields": [
                                                      {{ "id": "server", "label": "服务器", "kind": "url" }},
                                                      {{ "id": "password", "kind": "password" }} ] }},
@@ -1162,6 +1181,9 @@ mod tests {
         assert!(!m.provides.play_events);
         assert_eq!(m.provides.links, vec!["https"]);
         assert_eq!(m.provides.schemes, vec!["demo"]);
+        assert!(m.provides.share);
+        assert!(m.provides.song_links);
+        assert!(m.provides.playlist_edit);
         assert_eq!(m.provides.option, Some(("quality".into(), "音质".into())));
         assert_eq!(m.provides.style_res.as_deref(), Some("{res} · {option}"));
         let c = m.provides.connect.as_ref().unwrap();

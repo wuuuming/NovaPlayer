@@ -2,13 +2,19 @@
 use crate::api::{Client, Credential};
 use kit::json::{self, Value};
 
+pub struct Thumbs {
+    pub urls: Vec<(String, String)>,
+    pub tags: Vec<(String, kit::responses::TrackTags)>,
+}
+
 impl Client {
     /// Online metadata: words, cover, lyrics (get_song_detail_yqq + GetPlayLyricInfo; the
     /// lyric is 3DES-encrypted hex, crypto.rs).
-    /// Small covers for many songs (music.trackInfo.UniformRuleCtrl/CgiGetTrackInfo, 100 a
-    /// request): mid → 150 px album cover URL.
-    pub fn thumbs(&self, mids: &[String], cred: Option<&Credential>) -> Result<Vec<(String, String)>, String> {
-        let mut out = Vec::new();
+    /// Small covers and song tags for many songs (music.trackInfo.UniformRuleCtrl/CgiGetTrackInfo,
+    /// 100 a request).
+    pub fn thumbs(&self, mids: &[String], cred: Option<&Credential>) -> Result<Thumbs, String> {
+        let mut urls = Vec::new();
+        let mut tags = Vec::new();
         let mut any_ok = false;
         let mut last_err = None;
         for batch in mids.chunks(100) {
@@ -32,9 +38,33 @@ impl Client {
             };
             for t in data.get("tracks").and_then(Value::as_array).into_iter().flatten() {
                 let mid = t.get("mid").and_then(Value::as_str).unwrap_or_default();
+                if mid.is_empty() {
+                    continue;
+                }
+                let artist = t
+                    .get("singer")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter().filter_map(|x| x.get("name").and_then(Value::as_str)).collect::<Vec<_>>().join("/")
+                    })
+                    .unwrap_or_default();
+                tags.push((
+                    mid.to_owned(),
+                    kit::responses::TrackTags {
+                        title: t
+                            .get("title")
+                            .or_else(|| t.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        artist,
+                        album: t.at(&["album", "name"]).and_then(Value::as_str).unwrap_or("").to_owned(),
+                        duration: t.get("interval").and_then(Value::as_num_loose),
+                    },
+                ));
                 let album = t.at(&["album", "mid"]).and_then(Value::as_str).unwrap_or_default();
-                if !mid.is_empty() && !album.is_empty() {
-                    out.push((
+                if !album.is_empty() {
+                    urls.push((
                         mid.to_owned(),
                         format!("https://y.gtimg.cn/music/photo_new/T002R150x150M000{album}.jpg"),
                     ));
@@ -44,7 +74,7 @@ impl Client {
         if !mids.is_empty() && !any_ok {
             return Err(last_err.unwrap_or_else(|| "thumbs failed".into()));
         }
-        Ok(out)
+        Ok(Thumbs { urls, tags })
     }
 
     pub fn metadata(&self, mid: &str, cred: Option<&Credential>) -> Result<Vec<(String, Value)>, String> {

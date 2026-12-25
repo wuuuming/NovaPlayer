@@ -77,4 +77,6 @@ pub enum Answer {
     ImportLink(Option<String>),
     /// The clipboard's text for the playlist menu's "import link" row.
     MenuLink(Option<String>),
+    /// The clipboard's text pasted into the playlist menu's "add online song" box.
+    PasteOnlineSong(Option<String>),
 }

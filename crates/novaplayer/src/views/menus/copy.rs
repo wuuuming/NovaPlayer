@@ -19,6 +19,32 @@ pub(crate) fn open_words_menu(v: &mut Views, ui: &mut Ui, x: i32, y: i32) {
     show(v, ui, context_place(ui, x, y), None);
 }
 
+/// The song info page's location row pressed with the secondary button: copy location, and share
+/// when its plugin declares `provides.source.share`.
+pub(crate) fn open_location_menu(v: &mut Views, ui: &mut Ui, m: &crate::app::Models, x: i32, y: i32) {
+    let Some(song) = v.side_panel.info_of.as_ref().or_else(|| m.lists.playing().current()) else {
+        return close_menus(v, ui);
+    };
+    let can_share = crate::plugins::client::can_share(&song.path);
+    let menu = begin(v, ui, Kind::Location);
+    let _ = item(
+        v,
+        ui,
+        menu,
+        Icon::Copy,
+        &ui.t("menu.copy.location", &[]),
+        "",
+        Some(Command::Copy(CopyWhat::Location)),
+        true,
+        "loc-copy",
+    );
+    if can_share {
+        let _ =
+            item(v, ui, menu, Icon::Share, &ui.t("menu.share", &[]), "", Some(Command::ShareInfo), true, "loc-share");
+    }
+    show(v, ui, context_place(ui, x, y), None);
+}
+
 /// Beside 复制: the title, the artist, the album, the title with the artist; those the song
 /// has. Pressed again, it goes.
 pub(crate) fn open_copy_pick(v: &mut Views, ui: &mut Ui) {

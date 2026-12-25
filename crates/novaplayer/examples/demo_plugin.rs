@@ -77,6 +77,36 @@ fn handle(line: &str, out: &Out, polls: &AtomicU32) {
             }
             reply(out, id, &format!(r#""m3u8":{}"#, quote(&m3u)));
         }
+        "share" => {
+            let uri = field_str(line, "uri").unwrap_or_default();
+            let Some(n) = uri.strip_prefix("demo:tone:").filter(|n| !n.is_empty()) else {
+                return fail(out, id, "not a demo song");
+            };
+            reply(out, id, &format!(r#""url":{}"#, quote(&format!("https://demo.example/song/{n}"))));
+        }
+        "song" => {
+            let url = field_str(line, "url").unwrap_or_default();
+            let raw = url.trim();
+            let n = raw.strip_prefix("demo:song:").or_else(|| raw.strip_prefix("https://demo.example/song/"));
+            let Some(n) = n.filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric())) else {
+                return fail(out, id, "not a demo song link");
+            };
+            reply(
+                out,
+                id,
+                &format!(
+                    r#""uri":{},"title":{},"artist":"Demo","album":"Demo Album","duration":2.0"#,
+                    quote(&format!("demo:tone:{n}")),
+                    quote(&format!("Tone {n}"))
+                ),
+            );
+        }
+        "playlist.add" | "playlist.remove" => {
+            if field_str(line, "url").as_deref() == Some("demo:readonly") {
+                return fail(out, id, "readonly playlist");
+            }
+            reply(out, id, "");
+        }
         "options" => reply(
             out,
             id,

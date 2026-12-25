@@ -19,12 +19,6 @@ enum Unread {
 }
 
 impl Player {
-    /// Puts `song` at the end of kept playlist `id` (`add_songs_to`). Its name; `None` when
-    /// there is no such list.
-    pub fn add_song_to(&mut self, song: Song, id: u32) -> Option<String> {
-        self.add_songs_to(vec![song], id)
-    }
-
     /// Puts `songs` at the end of kept playlist `id`, in their order (in its play order as
     /// `Queue::append` does), wherever the list is now: shown, playing, or only in the store (a
     /// list never saved yet is empty). Many go in one read and one save: one by one, a second
@@ -89,13 +83,12 @@ impl Player {
         if (mv && pos == self.lists.shown_list.pos) || (to.is_some() && to == self.lists.shown_list.id) {
             return;
         }
-        let id = to.unwrap_or_else(|| self.lists.store.create(&ui.t("list.new", &[]), Origin::Made));
-        let Some(name) = self.add_song_to(song, id) else { return };
-        if mv {
-            self.lists.shown_list.remove(pos);
-            self.schedule_save();
-        }
-        self.toast(ui, ui.t(if mv { "toast.moved-to" } else { "toast.added-to" }, &[("name", &name)]));
+        let move_from = mv.then(|| MoveFrom {
+            source_id: self.lists.shown_list.id,
+            paths: vec![song.path.clone()],
+            clear_selection: false,
+        });
+        self.put_songs(ui, vec![song], to, move_from, PutToast::One { mv });
     }
 
     /// 添加到 / 移动到 for the chosen rows (multi-select): the shown list's chosen songs join
@@ -112,19 +105,46 @@ impl Player {
             return;
         }
         let songs: Vec<Song> = at.iter().filter_map(|&p| self.lists.shown_list.song_at(p).cloned()).collect();
-        let n = songs.len();
-        let id = to.unwrap_or_else(|| self.lists.store.create(&ui.t("list.new", &[]), Origin::Made));
-        let Some(name) = self.add_songs_to(songs, id) else { return };
-        if mv {
-            self.remove_positions(&at);
-            self.side_panel.select_none();
+        let move_from = mv.then(|| MoveFrom {
+            source_id: self.lists.shown_list.id,
+            paths: songs.iter().map(|s| s.path.clone()).collect(),
+            clear_selection: true,
+        });
+        self.put_songs(ui, songs, to, move_from, PutToast::Many { mv });
+    }
+
+    /// Removes the single song at play position `pos` from the shown list, syncing with the
+    /// service first when the list is an editable online playlist.
+    pub fn remove_row(&mut self, ui: &mut Ui, pos: usize) {
+        if pos >= self.lists.shown_list.len() || pos == self.lists.shown_list.pos {
+            return;
         }
-        let key = if mv { "toast.moved-n-to" } else { "toast.added-n-to" };
-        self.toast(ui, ui.t(key, &[("n", &n.to_string()), ("name", &name)]));
+        let Some(song) = self.lists.shown_list.song_at(pos).cloned() else { return };
+        if let Some(list_id) = self.lists.shown_list.id {
+            if let Some((plugin, url)) =
+                crate::plugins::client::editable_playlist(&self.plugin.registry, &self.lists.shown_list.list.origin)
+            {
+                if let Some((song_plugin, uri)) = crate::plugins::client::parse(&song.path) {
+                    if song_plugin == plugin {
+                        let then = RemoteEditThen::Remove {
+                            list_id,
+                            paths: vec![song.path],
+                            clear_selection: false,
+                            toast_count: false,
+                        };
+                        self.spawn_remote_edit(ui, plugin, url, false, vec![uri], then);
+                        return;
+                    }
+                }
+            }
+        }
+        self.lists.shown_list.remove(pos);
+        self.schedule_save();
     }
 
     /// 删除 for the chosen rows (its second press): they leave the shown list, but its current
-    /// song (`Queue::remove`); the choice goes.
+    /// song (`Queue::remove`); the choice goes. Editable online playlists confirm with the service
+    /// before removing locally.
     pub fn remove_selected(&mut self, ui: &mut Ui) {
         let cur = self.lists.shown_list.pos;
         let mut at = self.side_panel.selected_positions(&self.lists.shown_list);
@@ -133,9 +153,320 @@ impl Player {
         if n == 0 {
             return;
         }
+        if let Some(list_id) = self.lists.shown_list.id {
+            if let Some((plugin, url)) =
+                crate::plugins::client::editable_playlist(&self.plugin.registry, &self.lists.shown_list.list.origin)
+            {
+                let mut paths = Vec::with_capacity(n);
+                let mut uris = Vec::new();
+                for &p in &at {
+                    if let Some(s) = self.lists.shown_list.song_at(p) {
+                        paths.push(s.path.clone());
+                        if let Some((sp, uri)) = crate::plugins::client::parse(&s.path) {
+                            if sp == plugin {
+                                uris.push(uri);
+                            }
+                        }
+                    }
+                }
+                if !uris.is_empty() {
+                    let then = RemoteEditThen::Remove { list_id, paths, clear_selection: true, toast_count: true };
+                    self.spawn_remote_edit(ui, plugin, url, false, uris, then);
+                    return;
+                }
+            }
+        }
         self.remove_positions(&at);
         self.side_panel.select_none();
         self.toast(ui, ui.t("toast.removed-n", &[("n", &n.to_string())]));
+    }
+
+    /// Parses a song link or share text through the matching enabled plugin and adds the song to
+    /// the currently shown playlist (syncing `playlist.add` if it is an editable online playlist).
+    pub fn add_online_song(&mut self, ui: &mut Ui, input: String) {
+        let Some((plugin, url)) = crate::plugins::client::song_plugin_for(&self.plugin.registry, &input) else {
+            self.toast(ui, ui.t("toast.no-song-plugin", &[]));
+            return;
+        };
+        let list_id = self.lists.shown_list.id;
+        let acc = self.plugin.accounts.clone();
+        let task = ui.spawn_waiting(
+            move |_| crate::plugins::client::fetch_song(&acc, &plugin, &url),
+            move |result| Landed(Job::OnlineSongFetched { list_id, result }),
+        );
+        self.tasks.hold(Some(task));
+    }
+
+    pub(crate) fn on_online_song_fetched(&mut self, ui: &mut Ui, list_id: Option<u32>, result: Result<Song, String>) {
+        let song = match result {
+            Ok(s) => s,
+            Err(e) => return self.toast_error(ui, ui.t("toast.online-song-failed", &[("e", &e)])),
+        };
+        match list_id {
+            Some(id) => self.put_songs(ui, vec![song], Some(id), None, PutToast::OnlineSong),
+            None => {
+                let name = song.title().to_owned();
+                let was_empty = self.lists.shown_list.is_empty();
+                self.lists.shown_list.append(vec![Arc::new(song)]);
+                self.added(ui, 0);
+                if was_empty && !self.lists.shown_list.is_empty() && !self.playback.opened {
+                    self.lists.shown_list.set_pos(0);
+                    self.open_current(ui, Duration::ZERO, false);
+                }
+                self.toast(ui, ui.t("toast.online-song-added", &[("name", &name)]));
+            }
+        }
+    }
+
+    fn origin_of(&self, id: u32) -> Option<Origin> {
+        if self.lists.shown_list.id == Some(id) {
+            return Some(self.lists.shown_list.list.origin.clone());
+        }
+        if let Some(p) = self.lists.playing_list.as_ref().filter(|q| q.id == Some(id)) {
+            return Some(p.list.origin.clone());
+        }
+        self.lists.store.entry(id).map(|e| e.origin.clone())
+    }
+
+    fn spawn_remote_edit(
+        &mut self,
+        ui: &mut Ui,
+        plugin: String,
+        url: String,
+        add: bool,
+        uris: Vec<String>,
+        then: RemoteEditThen,
+    ) {
+        let acc = self.plugin.accounts.clone();
+        let then = Box::new(then);
+        let task = ui.spawn_waiting(
+            move |_| crate::plugins::client::edit_playlist(&acc, &plugin, &url, add, &uris),
+            move |result| Landed(Job::RemotePlaylistEdited { then, result }),
+        );
+        self.tasks.hold(Some(task));
+    }
+
+    fn put_songs(
+        &mut self,
+        ui: &mut Ui,
+        songs: Vec<Song>,
+        to: Option<u32>,
+        move_from: Option<MoveFrom>,
+        toast: PutToast,
+    ) {
+        if songs.is_empty() {
+            return;
+        }
+        // Check if target is an editable online playlist.
+        if let Some(target_id) = to {
+            if let Some(origin) = self.origin_of(target_id) {
+                if let Some((target_plugin, target_url)) =
+                    crate::plugins::client::editable_playlist(&self.plugin.registry, &origin)
+                {
+                    let mut matched = Vec::new();
+                    let mut uris = Vec::new();
+                    for s in songs {
+                        if let Some((sp, uri)) = crate::plugins::client::parse(&s.path) {
+                            if sp == target_plugin {
+                                matched.push(s);
+                                uris.push(uri);
+                            }
+                        }
+                    }
+                    if matched.is_empty() {
+                        self.toast_error(ui, ui.t("toast.online-list-same-service", &[]));
+                        return;
+                    }
+                    let move_from = move_from.map(|mf| MoveFrom {
+                        source_id: mf.source_id,
+                        paths: matched.iter().map(|s| s.path.clone()).collect(),
+                        clear_selection: mf.clear_selection,
+                    });
+                    let then = RemoteEditThen::Add { target_id, songs: matched, move_from, toast };
+                    self.spawn_remote_edit(ui, target_plugin, target_url, true, uris, then);
+                    return;
+                }
+            }
+        }
+        // Target is local or non-editable: if moving out of an editable online playlist, remove
+        // remotely first before adding locally and dropping from the source.
+        if let Some(mf) = &move_from {
+            if let Some(source_id) = mf.source_id {
+                if let Some(origin) = self.origin_of(source_id) {
+                    if let Some((src_plugin, src_url)) =
+                        crate::plugins::client::editable_playlist(&self.plugin.registry, &origin)
+                    {
+                        let mut uris = Vec::new();
+                        for s in &songs {
+                            if let Some((sp, uri)) = crate::plugins::client::parse(&s.path) {
+                                if sp == src_plugin {
+                                    uris.push(uri);
+                                }
+                            }
+                        }
+                        if !uris.is_empty() {
+                            let then = RemoteEditThen::MoveOut {
+                                source_id,
+                                target: to,
+                                songs,
+                                paths: mf.paths.clone(),
+                                clear_selection: mf.clear_selection,
+                                toast,
+                            };
+                            self.spawn_remote_edit(ui, src_plugin, src_url, false, uris, then);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        let target_id = to.unwrap_or_else(|| self.lists.store.create(&ui.t("list.new", &[]), Origin::Made));
+        self.apply_put_local(ui, target_id, songs, move_from, toast);
+    }
+
+    fn apply_put_local(
+        &mut self,
+        ui: &mut Ui,
+        target_id: u32,
+        songs: Vec<Song>,
+        move_from: Option<MoveFrom>,
+        toast: PutToast,
+    ) {
+        let count = songs.len();
+        let first_title = songs.first().map(|s| s.title().to_owned()).unwrap_or_default();
+        let was_empty = self.lists.shown_list.id == Some(target_id) && self.lists.shown_list.is_empty();
+        let Some(name) = self.add_songs_to(songs, target_id) else { return };
+        if matches!(toast, PutToast::OnlineSong)
+            && was_empty
+            && self.lists.shown_list.id == Some(target_id)
+            && !self.lists.shown_list.is_empty()
+            && !self.playback.opened
+        {
+            self.lists.shown_list.set_pos(0);
+            self.open_current(ui, Duration::ZERO, false);
+        }
+        self.show_put_toast(ui, toast, count, &first_title, &name);
+        if let Some(mf) = move_from {
+            self.remove_source_after_move(ui, mf);
+        }
+    }
+
+    fn remove_source_after_move(&mut self, ui: &mut Ui, mf: MoveFrom) {
+        if let Some(source_id) = mf.source_id {
+            if let Some(origin) = self.origin_of(source_id) {
+                if let Some((src_plugin, src_url)) =
+                    crate::plugins::client::editable_playlist(&self.plugin.registry, &origin)
+                {
+                    let mut uris = Vec::new();
+                    for p in &mf.paths {
+                        if let Some((sp, uri)) = crate::plugins::client::parse(p) {
+                            if sp == src_plugin {
+                                uris.push(uri);
+                            }
+                        }
+                    }
+                    if !uris.is_empty() {
+                        let then = RemoteEditThen::Remove {
+                            list_id: source_id,
+                            paths: mf.paths,
+                            clear_selection: mf.clear_selection,
+                            toast_count: false,
+                        };
+                        self.spawn_remote_edit(ui, src_plugin, src_url, false, uris, then);
+                        return;
+                    }
+                }
+            }
+            self.remove_paths_from_list(source_id, &mf.paths);
+            if mf.clear_selection && self.lists.shown_list.id == Some(source_id) {
+                self.side_panel.select_none();
+            }
+        } else if self.lists.shown_list.id.is_none() {
+            let cur = self.lists.shown_list.pos;
+            let at: Vec<usize> = (0..self.lists.shown_list.len())
+                .filter(|&p| p != cur)
+                .filter(|&p| self.lists.shown_list.song_at(p).is_some_and(|s| mf.paths.contains(&s.path)))
+                .collect();
+            if !at.is_empty() {
+                self.remove_positions(&at);
+            }
+            if mf.clear_selection {
+                self.side_panel.select_none();
+            }
+        }
+    }
+
+    fn remove_paths_from_list(&mut self, id: u32, paths: &[PathBuf]) -> usize {
+        let q = if self.lists.shown_list.id == Some(id) {
+            &mut self.lists.shown_list
+        } else if let Some(p) = self.lists.playing_list.as_mut().filter(|q| q.id == Some(id)) {
+            p
+        } else {
+            // The user switched away while remote removal was in flight: remove from the stored
+            // list file directly so the deleted songs do not linger on the next open.
+            self.lists.store.remove_paths(id, paths.to_vec());
+            self.lists.synced.remove(&id);
+            return 0;
+        };
+        let cur = q.pos;
+        let at: Vec<usize> = (0..q.len())
+            .filter(|&p| p != cur)
+            .filter(|&p| q.song_at(p).is_some_and(|s| paths.contains(&s.path)))
+            .collect();
+        let n = at.len();
+        if n > 0 {
+            let before = q.list.songs.len();
+            q.remove_many(&at);
+            if self.lists.shown_list.id == Some(id) && self.lists.shown_list.list.songs.len() != before {
+                self.lists.moved();
+            }
+            self.schedule_save();
+        }
+        n
+    }
+
+    fn show_put_toast(&mut self, ui: &mut Ui, toast: PutToast, count: usize, first_title: &str, name: &str) {
+        let msg = match toast {
+            PutToast::One { mv } => ui.t(if mv { "toast.moved-to" } else { "toast.added-to" }, &[("name", name)]),
+            PutToast::Many { mv } => {
+                let key = if mv { "toast.moved-n-to" } else { "toast.added-n-to" };
+                ui.t(key, &[("n", &count.to_string()), ("name", name)])
+            }
+            PutToast::OnlineSong => ui.t("toast.online-song-added", &[("name", first_title)]),
+        };
+        self.toast(ui, msg);
+    }
+
+    pub(crate) fn on_remote_playlist_edited(&mut self, ui: &mut Ui, then: RemoteEditThen, result: Result<(), String>) {
+        if let Err(e) = result {
+            self.toast_error(ui, ui.t("toast.online-edit-failed", &[("e", &e)]));
+            return;
+        }
+        match then {
+            RemoteEditThen::Remove { list_id, paths, clear_selection, toast_count } => {
+                let n = self.remove_paths_from_list(list_id, &paths);
+                if clear_selection && self.lists.shown_list.id == Some(list_id) {
+                    self.side_panel.select_none();
+                }
+                if toast_count && n > 0 {
+                    self.toast(ui, ui.t("toast.removed-n", &[("n", &n.to_string())]));
+                }
+            }
+            RemoteEditThen::Add { target_id, songs, move_from, toast } => {
+                self.apply_put_local(ui, target_id, songs, move_from, toast);
+            }
+            RemoteEditThen::MoveOut { source_id, target, songs, paths, clear_selection, toast } => {
+                let target_id = target.unwrap_or_else(|| self.lists.store.create(&ui.t("list.new", &[]), Origin::Made));
+                let count = songs.len();
+                let first_title = songs.first().map(|s| s.title().to_owned()).unwrap_or_default();
+                let Some(name) = self.add_songs_to(songs, target_id) else { return };
+                self.remove_paths_from_list(source_id, &paths);
+                if clear_selection && self.lists.shown_list.id == Some(source_id) {
+                    self.side_panel.select_none();
+                }
+                self.show_put_toast(ui, toast, count, &first_title, &name);
+            }
+        }
     }
 
     /// The shown list's songs at play positions `at` go in one pass.
@@ -188,9 +519,11 @@ impl Player {
         self.schedule_save();
         if !self.lists.shown_list.unprobed(key).is_empty() {
             self.fill_tags(ui);
-            self.lists.sort_waiting = Some((key, desc));
-            if let Some((_, left)) = self.lists.tag_fill {
-                self.toast(ui, ui.t("toast.reading-tags", &[("n", &left.to_string())]));
+            if self.lists.tag_fill.is_some() {
+                self.lists.sort_waiting = Some((key, desc));
+                if let Some((_, left)) = self.lists.tag_fill {
+                    self.toast(ui, ui.t("toast.reading-tags", &[("n", &left.to_string())]));
+                }
             }
         }
     }
@@ -206,7 +539,7 @@ impl Player {
         // Counted here, collected on the reader: a path copy per song of a 20 000-song list
         // took ~2.5 ms of the turn that landed it. The reader sees these same songs (shared).
         let songs = self.lists.shown_list.list.songs.clone();
-        let total = songs.iter().filter(|s| s.unread()).count();
+        let total = songs.iter().filter(|s| s.unread() && crate::plugins::client::parse_ref(&s.path).is_none()).count();
         if total == 0 {
             self.lists.tag_fill = None;
             return;
@@ -221,9 +554,12 @@ impl Player {
         let task = ui.spawn_waiting(
             move |cancel| {
                 let need: Vec<(usize, PathBuf)> = match unread_songs {
-                    Unread::Songs(songs) => {
-                        songs.iter().enumerate().filter(|(_, s)| s.unread()).map(|(i, s)| (i, s.path.clone())).collect()
-                    }
+                    Unread::Songs(songs) => songs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.unread() && crate::plugins::client::parse_ref(&s.path).is_none())
+                        .map(|(i, s)| (i, s.path.clone()))
+                        .collect(),
                     Unread::Paths(paths) => paths,
                 };
                 let t0 = std::time::Instant::now();
@@ -870,6 +1206,37 @@ impl Player {
         self.fill_tags(ui);
         self.toast(ui, ui.t("toast.list-reloaded", &[]));
     }
+}
+
+/// What follows a confirmed remote `playlist.add` or `playlist.remove` call.
+pub enum RemoteEditThen {
+    /// Remove matching `paths` from `list_id` (skipping the current song).
+    Remove { list_id: u32, paths: Vec<PathBuf>, clear_selection: bool, toast_count: bool },
+    /// Add `songs` to `target_id`; if moving, remove from `move_from` afterward (syncing if online).
+    Add { target_id: u32, songs: Vec<Song>, move_from: Option<MoveFrom>, toast: PutToast },
+    /// Remote removal from `source_id` succeeded; now add to `target` (creating a new list when
+    /// `None`) and drop `paths` locally from `source_id`.
+    MoveOut {
+        source_id: u32,
+        target: Option<u32>,
+        songs: Vec<Song>,
+        paths: Vec<PathBuf>,
+        clear_selection: bool,
+        toast: PutToast,
+    },
+}
+
+pub struct MoveFrom {
+    pub source_id: Option<u32>,
+    pub paths: Vec<PathBuf>,
+    pub clear_selection: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PutToast {
+    One { mv: bool },
+    Many { mv: bool },
+    OnlineSong,
 }
 
 /// What a list read from the store is for (`Player::list_read`).

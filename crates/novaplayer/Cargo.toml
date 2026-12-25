@@ -1,6 +1,6 @@
 [package]
 name = "novaplayer"
-version = "0.0.18"
+version = "0.0.19"
 license = "MIT OR Apache-2.0"
 edition = "2021"
 
@@ -15,7 +15,7 @@ count-allocs = []
 test-support = []
 
 [dependencies]
-novaui = { git = "https://github.com/wuuuming/NovaUI.git", rev = "dc0c16812630475f10ff5bd6485818da6c62ab3d" }
+novaui = { git = "https://github.com/wuuuming/NovaUI.git", rev = "3a662ffa546bc1a520f6fa4be4806c5354c224b1" }
 sha2 = "=0.11.0"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 # Deflate for the online-metadata cache (already in the build through png).
@@ -40,11 +40,11 @@ secret-service = { version = "=5.1.0", features = ["rt-async-io-crypto-rust"] }
 # Checks the fonts the build script downloads.
 sha2 = "0.10"
 # The image effects' GPU programs compiled at build time (NovaUI's).
-novaui-shaders = { git = "https://github.com/wuuuming/NovaUI.git", rev = "dc0c16812630475f10ff5bd6485818da6c62ab3d" }
+novaui-shaders = { git = "https://github.com/wuuuming/NovaUI.git", rev = "3a662ffa546bc1a520f6fa4be4806c5354c224b1" }
 
 [dev-dependencies]
 # Headless drivers (screenshots, increment audits) draw through `novaui::backend`.
-novaui = { git = "https://github.com/wuuuming/NovaUI.git", rev = "dc0c16812630475f10ff5bd6485818da6c62ab3d", features = ["backend"] }
+novaui = { git = "https://github.com/wuuuming/NovaUI.git", rev = "3a662ffa546bc1a520f6fa4be4806c5354c224b1", features = ["backend"] }
 # Tests play on player-core's null output (no device).
 player-core = { git = "https://github.com/wuuuming/Player-Core.git", rev = "787cd05f7a7dfd55a0ed33dad9e360081e13d64a", features = ["test-support"] }
 

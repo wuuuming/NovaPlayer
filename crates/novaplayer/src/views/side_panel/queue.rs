@@ -488,7 +488,7 @@ impl SidePanel {
                         crate::library::index::skipped();
                         inbox.send(Job::RowSkipped { list, idx, version });
                     } else {
-                        let (tags, thumb) = crate::library::index::row(&path, album.as_deref());
+                        let (tags, thumb) = crate::library::index::row_for(&path, album.as_deref(), needs_tags);
                         if wanted_now() {
                             inbox.send(Job::RowTags {
                                 list,

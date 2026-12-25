@@ -30,7 +30,10 @@
           "qr"
         ]
       },
-      "lists": true
+      "lists": true,
+      "share": true,
+      "song_links": true,
+      "playlist_edit": true
     },
     "metadata": true,
     "thumbs": true

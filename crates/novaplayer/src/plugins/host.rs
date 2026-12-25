@@ -53,16 +53,23 @@ impl Reply {
     /// The song's words an answer gives (`open`'s, `metadata`'s): the keys `title`, `artist`,
     /// `album`, `album_artist`, `track`, `date`, `genre` (plugins.md), each a `text`.
     pub fn tags(&self) -> crate::library::Tags {
-        crate::library::Tags {
-            title: self.text("title"),
-            artist: self.text("artist"),
-            album: self.text("album"),
-            album_artist: self.text("album_artist"),
-            track: self.text("track"),
-            date: self.text("date"),
-            genre: self.text("genre"),
-            duration: None,
-        }
+        tags_from_value(&self.value)
+    }
+}
+
+/// Parses song tags from a JSON object (`open`, `metadata`, or a `thumbs` `tags` entry).
+pub(crate) fn tags_from_value(v: &Value) -> crate::library::Tags {
+    let text = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_owned);
+    let duration = v.get("duration").and_then(Value::as_f64).filter(|d| *d > 0.0).map(Duration::from_secs_f64);
+    crate::library::Tags {
+        title: text("title"),
+        artist: text("artist"),
+        album: text("album"),
+        album_artist: text("album_artist"),
+        track: text("track"),
+        date: text("date"),
+        genre: text("genre"),
+        duration,
     }
 }
 

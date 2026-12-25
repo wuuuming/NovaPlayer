@@ -30,6 +30,19 @@ pub(crate) fn open_row_menu(v: &mut Views, ui: &mut Ui, m: &Models, place: usize
     }
     let _ =
         item(v, ui, menu, Icon::Delete, &ui.t("menu.remove", &[]), "", Some(Command::Remove(pos)), !stays, "rm-del");
+    if m.lists.shown_list.song_at(pos).is_some_and(|s| crate::plugins::client::can_share(&s.path)) {
+        let _ = item(
+            v,
+            ui,
+            menu,
+            Icon::Share,
+            &ui.t("menu.share", &[]),
+            "",
+            Some(Command::ShareRow(pos)),
+            true,
+            "rm-share",
+        );
+    }
     let _ = v.doc.instantiate(ui, menu, None, "MenuRule", &[], "rm-r");
     let _ = item(
         v,

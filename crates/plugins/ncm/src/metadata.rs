@@ -2,10 +2,16 @@
 use crate::api::Client;
 use kit::json::{self, Value};
 
+pub struct Thumbs {
+    pub urls: Vec<(u64, String)>,
+    pub songs: Vec<crate::api::Song>,
+}
+
 impl Client {
-    /// Small covers for many songs (v3/song/detail, up to 500 a request): id → 120 px cover URL.
-    pub fn thumbs(&self, ids: &[u64], token: Option<&str>) -> Result<Vec<(u64, String)>, String> {
-        let mut out = Vec::new();
+    /// Small covers and song tags for many songs (v3/song/detail, up to 500 a request).
+    pub fn thumbs(&self, ids: &[u64], token: Option<&str>) -> Result<Thumbs, String> {
+        let mut urls = Vec::new();
+        let mut songs = Vec::new();
         let mut any_ok = false;
         let mut last_err = None;
         for batch in ids.chunks(500) {
@@ -21,20 +27,23 @@ impl Client {
                 }
             };
             for s in a.body.get("songs").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(song) = crate::api::song_of(s) {
+                    songs.push(song);
+                }
                 let (Some(id), Some(u)) =
                     (s.get("id").and_then(Value::as_u64), s.at(&["al", "picUrl"]).and_then(Value::as_str))
                 else {
                     continue;
                 };
                 if !u.is_empty() {
-                    out.push((id, format!("{}?param=120y120", crate::api::https(u).split('?').next().unwrap_or(u))));
+                    urls.push((id, format!("{}?param=120y120", crate::api::https(u).split('?').next().unwrap_or(u))));
                 }
             }
         }
         if !ids.is_empty() && !any_ok {
             return Err(last_err.unwrap_or_else(|| "thumbs failed".into()));
         }
-        Ok(out)
+        Ok(Thumbs { urls, songs })
     }
 
     /// Online metadata: the song's words, its cover, its lyrics (v3/song/detail, song/lyric/v1).

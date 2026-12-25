@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
-/// A song to fetch a thumbnail for: its place in the list, path, plugin and reference there.
-type Item = (usize, PathBuf, String, String);
+/// A song to fetch a thumbnail (and missing tags) for: its place in the list, path, plugin,
+/// reference there, and whether its tags are unread.
+type Item = (usize, PathBuf, String, String, bool);
 
 /// A list as the prefetch began on it: its songs, its play order, the plugins that offer
 /// `thumbs`.
@@ -22,6 +23,8 @@ pub struct Rest {
     todo: Vec<Item>,
     /// Where their small covers are, as the plugins said (asked a hundred at a time).
     urls: HashMap<String, String>,
+    /// Optional per-song tags returned by `thumbs` (`None`: asked, none returned).
+    tags: HashMap<String, Option<crate::library::Tags>>,
 }
 
 impl Rest {
@@ -99,26 +102,37 @@ impl Player {
                         let Some(s) = songs.get(i) else { continue };
                         if let Some((plugin, uri)) = crate::plugins::client::parse(&s.path) {
                             if able.contains(&plugin) {
-                                rest.todo.push((i, s.path.clone(), plugin, uri));
+                                rest.todo.push((i, s.path.clone(), plugin, uri, s.unread()));
                             }
                         }
                     }
                 }
                 let mut idxs = Vec::new();
+                let mut tags_out = Vec::new();
                 let mut done = 0;
-                while done < rest.todo.len() && idxs.len() < BATCH {
+                while done < rest.todo.len() && idxs.len() < BATCH && tags_out.len() < 100 {
                     if cancel.cancelled() || busy.load(Relaxed) > 0 {
                         break;
                     }
-                    if crate::plugins::client::kept_thumb(&rest.todo[done].1).is_some() {
+                    let mut need_tags = rest.todo[done].4;
+                    if need_tags {
+                        if let Some(ct) = crate::plugins::client::cached_tags(&rest.todo[done].1) {
+                            tags_out.push((rest.todo[done].0, ct));
+                            need_tags = false;
+                        }
+                    }
+                    let has_thumb = crate::plugins::client::kept_thumb(&rest.todo[done].1).is_some();
+                    if has_thumb && !need_tags {
                         done += 1;
                         continue;
                     }
-                    if !rest.urls.contains_key(&rest.todo[done].3) {
-                        // The next hundred not kept yet: where their covers are, by plugin.
+                    let need_url = !has_thumb && !rest.urls.contains_key(&rest.todo[done].3);
+                    let need_batch_tags = need_tags && !rest.tags.contains_key(&rest.todo[done].3);
+                    if need_url || need_batch_tags {
+                        // The next hundred needing a cover or tags: ask each plugin once.
                         let next: Vec<&Item> = rest.todo[done..]
                             .iter()
-                            .filter(|t| crate::plugins::client::kept_thumb(&t.1).is_none())
+                            .filter(|t| t.4 || crate::plugins::client::kept_thumb(&t.1).is_none())
                             .take(100)
                             .collect();
                         let mut by_plugin: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
@@ -126,25 +140,39 @@ impl Player {
                             by_plugin.entry(t.2.as_str()).or_default().push(t.3.clone());
                         }
                         let mut urls = HashMap::new();
+                        let mut tags = HashMap::new();
                         for (plugin, uris) in by_plugin {
-                            urls.extend(crate::plugins::client::thumbs(&acc, plugin, &uris));
+                            let reply = crate::plugins::client::thumbs(&acc, plugin, &uris);
+                            urls.extend(reply.thumbs);
+                            for (u, tg) in reply.tags {
+                                tags.insert(u, Some(tg));
+                            }
                         }
-                        // A song the plugin named no cover for is not asked again.
+                        // A song the plugin named no cover or tags for is not asked again.
                         for t in next {
                             urls.entry(t.3.clone()).or_default();
+                            tags.entry(t.3.clone()).or_insert(None);
                         }
                         rest.urls.extend(urls);
+                        rest.tags.extend(tags);
                     }
                     let t = &rest.todo[done];
                     done += 1;
-                    if let Some(u) = rest.urls.get(&t.3).filter(|u| !u.is_empty()) {
-                        if crate::plugins::client::fetch_thumb(&t.1, u) {
-                            idxs.push(t.0);
+                    if need_tags {
+                        if let Some(Some(tg)) = rest.tags.get(&t.3).cloned() {
+                            tags_out.push((t.0, tg));
+                        }
+                    }
+                    if !has_thumb {
+                        if let Some(u) = rest.urls.get(&t.3).filter(|u| !u.is_empty()) {
+                            if crate::plugins::client::fetch_thumb(&t.1, u) {
+                                idxs.push(t.0);
+                            }
                         }
                     }
                 }
                 rest.todo.drain(..done);
-                Job::Thumbs { idxs, rest }
+                Job::Thumbs { idxs, tags: tags_out, rest }
             },
             Landed,
         );

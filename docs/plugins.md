@@ -58,6 +58,9 @@ enabled, and a plugin whose files changed since is off again (已更改，需重
                    "fields": [ { "id": "server", "label": "@server", "kind": "url" },
                                { "id": "password", "label": "@password", "kind": "password" } ] },
       "lists":   true,
+      "share":   true,
+      "song_links": true,
+      "playlist_edit": true,
       "option":  { "id": "quality", "name": "@quality" },
       "style":   { "res": "{res} · {option}" }
     },
@@ -86,6 +89,12 @@ enabled, and a plugin whose files changed since is off again (已更改，需重
     - `connect`: see §connect. `flows` is required and not empty; `fields` only with `form`.
     - `lists`: the connected user's own playlists can be listed (`lists`); the player offers
       them for import (导入歌单…).
+    - `share`: optional boolean (default `false`). When `true`, the plugin answers `share` to
+      turn one of its song URIs into a clean shareable web link.
+    - `song_links`: optional boolean (default `false`). When `true`, the plugin answers `song`
+      to turn a song link (or share text containing one) into a song URI and its tags.
+    - `playlist_edit`: optional boolean (default `false`). When `true`, the plugin answers
+      `playlist.add` and `playlist.remove` to modify editable playlists on the service.
     - `option`: one choice its songs come in (quality, …); `style.res` is the template of the
       line under the artwork: `{res}` the stream's own resolution, `{option}` the chosen value's name.
   - `metadata`, `thumbs`: it answers those calls.
@@ -159,14 +168,26 @@ the plugin's wherever it is found: in a list the plugin made, or in any `.m3u8` 
 | call       | parameters              | answer                                                          |
 |------------|-------------------------|-----------------------------------------------------------------|
 | `playlist` | `url`, `credential`?    | `m3u8`: the list as an extended M3U8 text (`#PLAYLIST:` the name, then `#EXTINF` / `#EXTALB` and the song's URI); `unavailable`? (songs it left out, a count) |
+| `share`    | `uri`                   | `url`: a clean shareable web link for the song (no credential needed) |
+| `song`     | `url`, `credential`?    | `uri` (the song's URI), `title`, optional `artist`, `album`, `duration` (seconds), `updated_credential`? |
+| `playlist.add` | `url`, `uris`, `credential`? | `{}` (optional `updated_credential`?); fails with `ok: false` on error |
+| `playlist.remove` | `url`, `uris`, `credential`? | `{}` (optional `updated_credential`?); fails with `ok: false` on error |
 | `resolve`  | `uri`, `option`?, `credential`? | `url`: a playable address (http(s) or a local file); `option`?, `option_name`? (the value it was given at) |
 | `options`  | `uri`, `credential`?    | `values`: `[{id, name, label}]`, in the plugin's order           |
-| `thumbs`   | `uris`, `credential`?   | `thumbs`: `{uri: cover URL}` for as many as it can (small covers) |
+| `thumbs`   | `uris`, `credential`?   | `thumbs`: `{uri: cover URL}` for as many as it can (small covers); optional `tags`: `{uri: {title?, artist?, album?, duration?}}` |
 | `command`  | `name`, `uri`, `credential`? | `toast`? (text to show), `refresh`? (the song's face is asked again) |
 
 - `playlist` is asked for links whose scheme (or host, for `https`) is in `provides.links`: the
   playlist menu's 从链接导入. A song the service withholds is left out of `m3u8` and counted in
   `unavailable`.
+- `share` is asked when `provides.source.share` is `true`: given one of the plugin's song URIs,
+  it returns a canonical shareable web URL without tracking parameters.
+- `song` is asked when `provides.source.song_links` is `true`: `url` may be a bare song link,
+  a plugin song URI, or share text containing a matching song link.
+- `playlist.add` and `playlist.remove` are asked when `provides.source.playlist_edit` is `true`:
+  `url` is the playlist URL and `uris` is the array of song URIs to add or remove. The plugin fails
+  with `ok: false` and a human-readable `error` when the user is not signed in, lacks permission,
+  or passes an invalid playlist or song.
 - `resolve` is called right before a song plays. The address is used once and never stored:
   services forbid caching their streams. `option` is the user's chosen value of `provides.option`.
   A song that does not come in it is given at another value, named in the answer's `option`:
@@ -205,8 +226,8 @@ ids unique). `provides.source.lists: true` when the connected user's own playlis
 - `credential` is a string the player does not read: whatever the plugin needs to act for the
   account later (cookies, a JSON of keys). The player keeps it in the system's credential store
   (Windows Credential Manager, the Secret Service on Linux) under `NovaPlayer/<plugin id>`, and
-  passes it as `credential`, only to that plugin's calls (`playlist`, `resolve`, `options`,
-  `thumbs`, `command`, `lists`, `play_event`). It is absent when nobody is connected. A plugin that
+  passes it as `credential`, only to that plugin's calls (`playlist`, `song`, `playlist.add`,
+  `playlist.remove`, `resolve`, `options`, `thumbs`, `command`, `lists`, `play_event`). It is absent when nobody is connected. A plugin that
   refreshes its credential may include `"updated_credential": "<new>"` in any answer; when non-empty
   and different from the credential sent, NovaPlayer persists it back to the credential store.
 - The user's password never passes through NovaPlayer for `qr` / `url` flows; in a `form` it

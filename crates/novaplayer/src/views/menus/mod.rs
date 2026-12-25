@@ -25,6 +25,8 @@ pub enum Kind {
     Playlist {
         /// The playlist being renamed in the playlist flyout (its name box is up).
         rename_id: Option<u32>,
+        /// The inline add-online-song box is up (mutually exclusive with `rename_id`).
+        add_song: bool,
     },
     App,
     Drag,
@@ -35,6 +37,8 @@ pub enum Kind {
     Cover,
     /// The song's words under the artwork (`copy::open_words_menu`).
     Words,
+    /// The song info page's location row (`copy::open_location_menu`).
+    Location,
     /// A lyric line's (`copy::open_lyric_menu`).
     Lyric,
     /// The song's option values, for the song opened `song`th (`Playback::song_version`).
@@ -77,7 +81,7 @@ impl Kind {
             Kind::Drag => Some("flyout_w_drag"),
             Kind::Row | Kind::Sort => Some("flyout_w_narrow"),
             Kind::Cover => Some("flyout_w_cover"),
-            Kind::Words | Kind::Lyric => Some("flyout_w_narrow"),
+            Kind::Words | Kind::Location | Kind::Lyric => Some("flyout_w_narrow"),
             Kind::Option { .. } | Kind::Output | Kind::Drop(_) | Kind::Selection => None,
         }
     }

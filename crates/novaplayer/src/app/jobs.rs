@@ -201,10 +201,11 @@ pub enum Job {
     },
     /// Files of the playlists folder edited outside this process.
     StoreChanged(Vec<PathBuf>),
-    /// Prefetched thumbnails landed (the songs' indexes): their rows ask again. `rest`: what is
-    /// left to fetch.
+    /// Prefetched thumbnails (and optional batch tags) landed (the songs' indexes): their rows
+    /// ask again. `rest`: what is left to fetch.
     Thumbs {
         idxs: Vec<usize>,
+        tags: Vec<(usize, library::Tags)>,
         rest: crate::plugins::prefetch::Rest,
     },
     /// A link's list read again from its service (opened this session, or 重新扫描).
@@ -216,6 +217,18 @@ pub enum Job {
         songs: Vec<Song>,
         unavailable: usize,
         told: bool,
+    },
+    /// A shareable link returned by a song's plugin (`share`).
+    Shared(Result<String, String>),
+    /// A single online song fetched from a link or share text (`song`).
+    OnlineSongFetched {
+        list_id: Option<u32>,
+        result: Result<Song, String>,
+    },
+    /// A remote `playlist.add` or `playlist.remove` call finished.
+    RemotePlaylistEdited {
+        then: Box<crate::library::lists::RemoteEditThen>,
+        result: Result<(), String>,
     },
     /// The values of its plugin's option the playing song comes in (the option flyout).
     Options {
@@ -431,6 +444,7 @@ impl Player {
                             .map(std::sync::Arc::make_mut)
                         {
                             s.tags = tg.clone();
+                            s.probed = true;
                         }
                         self.lists.shown_list.version += 1;
                         self.lists.shown_list.content_version += 1;
@@ -440,6 +454,7 @@ impl Player {
                                 p.list.songs_mut().iter_mut().filter(|s| s.path == path).map(std::sync::Arc::make_mut)
                             {
                                 s.tags = tg.clone();
+                                s.probed = true;
                             }
                         }
                     }
@@ -486,6 +501,15 @@ impl Player {
                 Job::LinkSynced { id, version, retried, songs, unavailable, told } => {
                     self.on_link_synced(ui, id, (version, retried), songs, unavailable, told)
                 }
+                Job::Shared(result) => match result {
+                    Ok(url) => {
+                        ui.write_clipboard(url);
+                        self.toast(ui, ui.t("toast.shared", &[]));
+                    }
+                    Err(e) => self.toast_error(ui, ui.t("toast.share-failed", &[("e", &e)])),
+                },
+                Job::OnlineSongFetched { list_id, result } => self.on_online_song_fetched(ui, list_id, result),
+                Job::RemotePlaylistEdited { then, result } => self.on_remote_playlist_edited(ui, *then, result),
                 Job::StoreChanged(files) => self.on_store_changed(ui, files),
                 Job::PluginCommandDone { path, song, result } => match result {
                     Ok((toast, refresh)) => {
@@ -503,9 +527,31 @@ impl Player {
                     }
                     Err(e) => self.toast_error(ui, e),
                 },
-                Job::Thumbs { idxs, rest } => {
+                Job::Thumbs { idxs, tags, rest } => {
                     for i in idxs {
                         self.side_panel.forget_thumb(i);
+                    }
+                    if !tags.is_empty() {
+                        let mut names_changed = false;
+                        for (i, t) in tags {
+                            if let Some(s) = self.lists.shown_list.list.song_mut(i) {
+                                let (title, artist, album) =
+                                    (s.tags.title.clone(), s.tags.artist.clone(), s.tags.album.clone());
+                                s.tags.fill_from(&t);
+                                s.probed = true;
+                                if s.tags.title != title || s.tags.artist != artist || s.tags.album != album {
+                                    names_changed = true;
+                                }
+                            }
+                        }
+                        self.lists.shown_list.version += 1;
+                        if names_changed {
+                            self.lists.shown_list.content_version += 1;
+                        }
+                        if let Some((k, d)) = self.lists.shown_list.sorted_by() {
+                            self.lists.shown_list.resort(k, d);
+                        }
+                        self.schedule_save();
                     }
                     self.prefetch_more(ui, rest);
                 }
@@ -664,8 +710,16 @@ impl Player {
                 Job::RowTags { list, idx, version, tags, thumb } => {
                     if self.rows_current(list, version) {
                         if let Some(s) = self.lists.shown_list.list.song_mut(idx) {
-                            s.took_tags(tags);
-                            self.lists.shown_list.content_version += 1;
+                            if crate::plugins::client::parse_ref(&s.path).is_some() {
+                                if let Some(t) = tags {
+                                    s.tags.fill_from(&t);
+                                    s.probed = true;
+                                    self.lists.shown_list.content_version += 1;
+                                }
+                            } else {
+                                s.took_tags(tags);
+                                self.lists.shown_list.content_version += 1;
+                            }
                         }
                         let failed = thumb.is_none()
                             && self.lists.shown_list.list.songs.get(idx).is_some_and(|s| {

@@ -158,6 +158,30 @@ pub struct Tags {
     pub duration: Option<Duration>,
 }
 
+impl Tags {
+    /// Fills any missing or blank fields from `other` without overwriting values already present.
+    pub fn fill_from(&mut self, other: &Tags) {
+        let fill = |dst: &mut Option<String>, src: &Option<String>| {
+            let missing = dst.as_deref().is_none_or(|s| s.trim().is_empty());
+            if missing {
+                if let Some(v) = src.as_deref().filter(|s| !s.trim().is_empty()) {
+                    *dst = Some(v.to_owned());
+                }
+            }
+        };
+        fill(&mut self.title, &other.title);
+        fill(&mut self.artist, &other.artist);
+        fill(&mut self.album, &other.album);
+        fill(&mut self.album_artist, &other.album_artist);
+        fill(&mut self.track, &other.track);
+        fill(&mut self.genre, &other.genre);
+        fill(&mut self.date, &other.date);
+        if self.duration.is_none() {
+            self.duration = other.duration;
+        }
+    }
+}
+
 /// The words of what a probe found.
 impl From<&crate::player_core::MediaTags> for Tags {
     fn from(t: &crate::player_core::MediaTags) -> Self {
@@ -917,20 +941,32 @@ pub fn read_m3u(path: &Path) -> (Vec<Song>, usize) {
         } else {
             crate::player_core::legacy_text::decode_ansi(&bytes)
         };
-    let m = parse_m3u8(&text, path.parent());
+    let mut m = parse_m3u8(&text, path.parent());
+    for s in &mut m.songs {
+        if crate::plugins::client::parse_ref(&s.path).is_some() {
+            let has = |o: &Option<String>| o.as_deref().is_some_and(|v| !v.trim().is_empty());
+            if has(&s.tags.title) && has(&s.tags.artist) && has(&s.tags.album) {
+                s.probed = true;
+            }
+        }
+    }
     (m.songs, m.missing)
 }
 
 pub fn write_m3u8(path: &Path, songs: &[&Song]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
+    let clean = |v: &str| v.replace(['\r', '\n'], " ");
     let mut s = String::from("#EXTM3U\n");
     for song in songs {
         let secs = song.tags.duration.map_or(-1, |d| d.as_secs() as i64);
         let name = match &song.tags.artist {
-            Some(a) => format!("{a} - {}", song.title()),
-            None => song.title().to_owned(),
+            Some(a) => format!("{} - {}", clean(a), clean(song.title())),
+            None => clean(song.title()),
         };
         s.push_str(&format!("#EXTINF:{secs},{name}\n"));
+        if let Some(album) = song.tags.album.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            s.push_str(&format!("#EXTALB:{}\n", clean(album)));
+        }
         let rel = song.path.strip_prefix(dir).map(Path::to_path_buf).unwrap_or_else(|_| song.path.clone());
         s.push_str(&rel.to_string_lossy());
         s.push('\n');
@@ -1475,5 +1511,50 @@ mod rescan_tests {
         assert_eq!(both.groups[0].lines, vec!["夜に駆ける".to_string()]);
         assert_eq!(both.groups[0].layers, [("trans".to_owned(), "向夜晚奔去".to_owned())]);
         assert_eq!(both.groups[1].layers, [("trans".to_owned(), "像是沉没一般".to_owned())]);
+    }
+
+    #[test]
+    fn write_m3u8_roundtrips_album() {
+        let dir = std::env::temp_dir().join(format!("np-m3u8-album-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("list.m3u8");
+        let mut s = Song::new(PathBuf::from("https://example.com/song.mp3"));
+        s.tags.title = Some("Song Title".into());
+        s.tags.artist = Some("Artist\nName".into());
+        s.tags.album = Some("Album Name".into());
+        s.tags.duration = Some(Duration::from_secs(215));
+        write_m3u8(&file, &[&s]).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("#EXTALB:Album Name\n"), "exported m3u8 must include #EXTALB: {text}");
+        let parsed = parse_m3u8(&text, Some(&dir));
+        assert_eq!(parsed.songs.len(), 1);
+        let back = &parsed.songs[0];
+        assert_eq!(back.tags.title.as_deref(), Some("Song Title"));
+        assert_eq!(back.tags.artist.as_deref(), Some("Artist Name"));
+        assert_eq!(back.tags.album.as_deref(), Some("Album Name"));
+        assert_eq!(back.tags.duration, Some(Duration::from_secs(215)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tags_fill_from_keeps_existing_and_fills_missing() {
+        let mut dst = Tags {
+            title: Some("Original".into()),
+            artist: Some(" ".into()),
+            duration: Some(Duration::from_secs(180)),
+            ..Default::default()
+        };
+        let src = Tags {
+            title: Some("Replacement".into()),
+            artist: Some("New Artist".into()),
+            album: Some("New Album".into()),
+            duration: Some(Duration::from_secs(200)),
+            ..Default::default()
+        };
+        dst.fill_from(&src);
+        assert_eq!(dst.title.as_deref(), Some("Original"));
+        assert_eq!(dst.artist.as_deref(), Some("New Artist"));
+        assert_eq!(dst.album.as_deref(), Some("New Album"));
+        assert_eq!(dst.duration, Some(Duration::from_secs(180)));
     }
 }

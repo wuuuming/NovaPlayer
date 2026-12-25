@@ -841,7 +841,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1523,12 +1523,12 @@ dependencies = [
 
 [[package]]
 name = "nova-icons"
-version = "0.0.3"
-source = "git+https://github.com/wuuuming/NovaUI.git?rev=dc0c16812630475f10ff5bd6485818da6c62ab3d#dc0c16812630475f10ff5bd6485818da6c62ab3d"
+version = "0.0.4"
+source = "git+https://github.com/wuuuming/NovaUI.git?rev=3a662ffa546bc1a520f6fa4be4806c5354c224b1#3a662ffa546bc1a520f6fa4be4806c5354c224b1"
 
 [[package]]
 name = "novaplayer"
-version = "0.0.18"
+version = "0.0.19"
 dependencies = [
  "image",
  "miniz_oxide 0.8.9",
@@ -1582,8 +1582,8 @@ dependencies = [
 
 [[package]]
 name = "novaui"
-version = "0.0.3"
-source = "git+https://github.com/wuuuming/NovaUI.git?rev=dc0c16812630475f10ff5bd6485818da6c62ab3d#dc0c16812630475f10ff5bd6485818da6c62ab3d"
+version = "0.0.4"
+source = "git+https://github.com/wuuuming/NovaUI.git?rev=3a662ffa546bc1a520f6fa4be4806c5354c224b1#3a662ffa546bc1a520f6fa4be4806c5354c224b1"
 dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
@@ -1617,8 +1617,8 @@ dependencies = [
 
 [[package]]
 name = "novaui-shaders"
-version = "0.0.3"
-source = "git+https://github.com/wuuuming/NovaUI.git?rev=dc0c16812630475f10ff5bd6485818da6c62ab3d#dc0c16812630475f10ff5bd6485818da6c62ab3d"
+version = "0.0.4"
+source = "git+https://github.com/wuuuming/NovaUI.git?rev=3a662ffa546bc1a520f6fa4be4806c5354c224b1#3a662ffa546bc1a520f6fa4be4806c5354c224b1"
 dependencies = [
  "naga",
 ]
@@ -2136,7 +2136,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2467,7 +2467,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2915,7 +2915,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

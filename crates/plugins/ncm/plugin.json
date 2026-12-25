@@ -24,6 +24,9 @@
         ]
       },
       "lists": true,
+      "share": true,
+      "song_links": true,
+      "playlist_edit": true,
       "option": {
         "id": "quality",
         "name": "@quality"

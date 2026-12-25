@@ -548,6 +548,8 @@ enum W {
     WriteList(PathBuf, Box<List>),
     /// Songs appended atomically to a list file on the writer thread (avoids read-modify-write races).
     AppendList(PathBuf, String, Vec<std::sync::Arc<crate::library::Song>>),
+    /// Songs matching any of these paths removed atomically on the writer thread.
+    RemovePaths(PathBuf, Vec<PathBuf>),
     Delete(PathBuf),
     /// A list read and decoded, after every write asked before it, handed to its continuation.
     Read(PathBuf, Box<dyn FnOnce(Option<List>) + Send>),
@@ -824,6 +826,19 @@ fn run_writer(rx: std::sync::mpsc::Receiver<W>, seen_w: Seen, cold: ColdCache, h
             q.append(songs);
             write_list_parts(&seen_w, &cold, &hot, &p, &q.to_list());
         }
+        W::RemovePaths(p, paths) => {
+            flush_pending(&seen_w, &cold, &hot, pending);
+            if let Some(list) = read_list_cached(&p, &cold, &hot) {
+                let mut q = crate::library::queue::Queue::default();
+                q.adopt(list, None);
+                let at: Vec<usize> =
+                    (0..q.len()).filter(|&pos| q.song_at(pos).is_some_and(|s| paths.contains(&s.path))).collect();
+                if !at.is_empty() {
+                    q.remove_many(&at);
+                    write_list_parts(&seen_w, &cold, &hot, &p, &q.to_list());
+                }
+            }
+        }
         W::Read(p, then) => {
             flush_pending(&seen_w, &cold, &hot, pending);
             then(read_list_cached(&p, &cold, &hot));
@@ -970,6 +985,15 @@ impl Store {
         e.count += songs.len();
         self.save_index();
         let _ = self.tx.send(W::AppendList(p, name, songs));
+    }
+
+    /// Removes songs matching `paths` from list `id` atomically on the store's writer thread.
+    pub fn remove_paths(&mut self, id: u32, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(p) = self.path(id) else { return };
+        let _ = self.tx.send(W::RemovePaths(p, paths));
     }
 
     /// Reads list `id` on the store's thread, after the writes asked before (a list just saved

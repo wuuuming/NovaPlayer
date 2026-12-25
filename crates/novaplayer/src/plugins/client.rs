@@ -68,6 +68,151 @@ pub fn plugin_for(reg: &crate::plugins::registry::Registry, url: &str) -> Option
     })
 }
 
+/// Whether an enabled plugin can return a clean shareable link for the song at `path`.
+pub fn can_share(path: &Path) -> bool {
+    parse(path).is_some_and(|(plugin, _)| crate::plugins::pcm::can_share(&plugin))
+}
+
+/// Asks the song's plugin for a clean shareable URL (`share`).
+pub fn share(path: &Path) -> Result<String, String> {
+    let (plugin, uri) = parse(path).ok_or_else(|| novaui::i18n::t("err.share-unsupported", &[]))?;
+    let r = host().ask(&plugin, "share", &[("uri", Value::Str(uri))])?;
+    r.str("url")
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| novaui::i18n::t("err.share-empty", &[]))
+}
+
+/// Whether any enabled plugin declares `provides.source.song_links`.
+pub fn has_song_link_plugin(reg: &crate::plugins::registry::Registry) -> bool {
+    reg.list.iter().any(|p| p.is_on() && p.manifest.as_ref().is_some_and(|m| m.provides.song_links))
+}
+
+/// Candidate URL/URI tokens inside `input` (supports bare tokens and pasted share text).
+fn candidate_tokens(input: &str) -> Vec<&str> {
+    fn trim_tail(s: &str) -> &str {
+        s.trim_end_matches([')', ']', '}', ',', '.', ';', ':', '\'', '"', '!', '?'])
+    }
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let is_url_char = |c: char| c.is_ascii() && !c.is_ascii_whitespace() && !matches!(c, '"' | '\'' | '<' | '>');
+    let is_delim = |c: char| {
+        !c.is_ascii()
+            || c.is_ascii_whitespace()
+            || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';')
+    };
+    let starts_http_ci = |s: &str| {
+        let b = s.as_bytes();
+        (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"))
+            || (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
+    };
+    // Pass 1: extract `http(s)://` URLs anywhere in the text (even glued to ASCII prefixes like
+    // `link:https://...` or `Song(https://...)`), stopping at whitespace/quotes/non-ASCII.
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &trimmed[i..];
+        if starts_http_ci(rest) {
+            let end = rest.find(|c: char| !is_url_char(c)).unwrap_or(rest.len());
+            let tok = trim_tail(&rest[..end]);
+            if !tok.is_empty() && !out.contains(&tok) {
+                out.push(tok);
+            }
+            i += end.max(1);
+            continue;
+        }
+        i += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    // Pass 2: extract non-http `<scheme>:` tokens on delimiter boundaries.
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &trimmed[i..];
+        let boundary = i == 0 || trimmed[..i].chars().next_back().is_some_and(is_delim);
+        if boundary && rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            let end = rest.find(is_delim).unwrap_or(rest.len());
+            let tok = trim_tail(&rest[..end]);
+            if !tok.contains("://") && scheme(tok).is_some() && !out.contains(&tok) {
+                out.push(tok);
+            }
+            i += end.max(1);
+            continue;
+        }
+        i += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    out
+}
+
+/// Finds an enabled plugin declaring `provides.source.song_links` that matches a URL/URI inside
+/// `input` (bare link/URI or pasted share text), returning `(plugin_id, extracted_url)`.
+pub fn song_plugin_for(reg: &crate::plugins::registry::Registry, input: &str) -> Option<(String, String)> {
+    for tok in candidate_tokens(input) {
+        let Some(sc) = scheme(tok).map(str::to_ascii_lowercase) else { continue };
+        let host =
+            tok.split_once("://").map(|(_, r)| r.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase());
+        let hit = reg.list.iter().filter(|p| p.is_on()).find_map(|p| {
+            let m = p.manifest.as_ref()?;
+            if !m.provides.song_links {
+                return None;
+            }
+            let by_link = m.provides.links.iter().any(|s| {
+                let s = s.to_ascii_lowercase();
+                s == sc || host.as_deref().is_some_and(|h| h == s || h.ends_with(&format!(".{s}")))
+            });
+            let by_scheme = m.provides.schemes.iter().any(|s| s.eq_ignore_ascii_case(&sc));
+            (by_link || by_scheme).then(|| p.id())
+        });
+        if let Some(plugin) = hit {
+            return Some((plugin, tok.to_owned()));
+        }
+    }
+    None
+}
+
+/// Asks `plugin` to parse a song link or share text into a [`Song`] (`song`).
+pub fn fetch_song(acc: &Accounts, plugin: &str, url: &str) -> Result<Song, String> {
+    let r = ask_with_account(acc, plugin, "song", vec![("url", Value::Str(url.to_owned()))])?;
+    let uri = r
+        .str("uri")
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| novaui::i18n::t("err.plugin-no-song", &[]))?;
+    let mut song = Song::new(std::path::PathBuf::from(uri));
+    let tags = crate::plugins::host::tags_from_value(&r.value);
+    if let Some(t) = &tags.title {
+        song.name = t.clone();
+    }
+    song.probed = tags.title.is_some() || tags.artist.is_some() || tags.album.is_some();
+    song.tags = tags;
+    Ok(song)
+}
+
+/// Returns `(plugin_id, playlist_url)` when `origin` is an online playlist whose enabled plugin
+/// declares `provides.source.playlist_edit`.
+pub fn editable_playlist(
+    reg: &crate::plugins::registry::Registry,
+    origin: &crate::library::store::Origin,
+) -> Option<(String, String)> {
+    let crate::library::store::Origin::Link(url) = origin else { return None };
+    let plugin = plugin_for(reg, url)?;
+    let can = reg.manifest(&plugin).is_some_and(|m| m.provides.playlist_edit);
+    can.then(|| (plugin, url.clone()))
+}
+
+/// Adds or removes song `uris` in an editable online playlist (`playlist.add` / `playlist.remove`).
+pub fn edit_playlist(acc: &Accounts, plugin: &str, url: &str, add: bool, uris: &[String]) -> Result<(), String> {
+    let call = if add { "playlist.add" } else { "playlist.remove" };
+    let params = vec![
+        ("url", Value::Str(url.to_owned())),
+        ("uris", Value::Arr(uris.iter().map(|u| Value::Str(u.clone())).collect())),
+    ];
+    ask_with_account(acc, plugin, call, params)?;
+    Ok(())
+}
+
 /// A playlist read from a link: its name and songs.
 pub struct Fetched {
     pub name: String,
@@ -399,19 +544,46 @@ pub fn set_stamps(reg: &crate::plugins::registry::Registry) {
     }
 }
 
-/// Small covers for many of a plugin's songs (`thumbs`): uri → cover URL. Empty when the plugin
-/// does not offer it or the call fails.
-pub fn thumbs(acc: &Accounts, plugin: &str, uris: &[String]) -> Vec<(String, String)> {
+/// Batch answer from a plugin's `thumbs` call: cover URLs and optional per-song tags.
+#[derive(Default)]
+pub struct ThumbsReply {
+    pub thumbs: Vec<(String, String)>,
+    pub tags: Vec<(String, Tags)>,
+}
+
+pub(crate) fn parse_thumbs_reply(v: &Value) -> ThumbsReply {
+    let thumbs = match v.get("thumbs") {
+        Some(Value::Obj(m)) => m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect(),
+        _ => Vec::new(),
+    };
+    let tags = match v.get("tags") {
+        Some(Value::Obj(m)) => m
+            .iter()
+            .filter(|(_, v)| matches!(v, Value::Obj(_)))
+            .map(|(k, v)| (k.clone(), crate::plugins::host::tags_from_value(v)))
+            .collect(),
+        _ => Vec::new(),
+    };
+    ThumbsReply { thumbs, tags }
+}
+
+/// Small covers (and optional tags) for many of a plugin's songs (`thumbs`).
+/// Empty when the plugin does not offer it or the call fails.
+pub fn thumbs(acc: &Accounts, plugin: &str, uris: &[String]) -> ThumbsReply {
     let Ok(r) = ask_with_account(
         acc,
         plugin,
         "thumbs",
         vec![("uris", Value::Arr(uris.iter().map(|u| Value::Str(u.clone())).collect()))],
     ) else {
-        return Vec::new();
+        return ThumbsReply::default();
     };
-    let Some(Value::Obj(m)) = r.value.get("thumbs") else { return Vec::new() };
-    m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect()
+    parse_thumbs_reply(&r.value)
+}
+
+/// Tags already kept on disk in the online face cache, if any.
+pub fn cached_tags(path: &Path) -> Option<Tags> {
+    cache::read(path).map(|f| f.tags)
 }
 
 /// A row's thumbnail as kept (the prefetched small cover's, else its kept face's), when it is.
@@ -857,6 +1029,137 @@ mod tests {
         assert_eq!(res_line(t, "48 kHz / 24-bit FLAC", ""), ("48 kHz / 24-bit FLAC".into(), String::new()));
         assert_eq!(res_line(t, "", "无损"), (String::new(), "无损".into()));
         assert_eq!(res_line(None, "x", "y"), ("x".into(), String::new()));
+    }
+
+    #[test]
+    fn thumbs_reply_parses_optional_tags() {
+        let with_tags = novaplayer_plugin_protocol::json::parse(
+            r#"{
+                "thumbs": {"ncm:song:1": "https://img/1.jpg"},
+                "tags": {
+                    "ncm:song:1": {"title": "Song", "artist": "Art", "album": "Alb", "duration": 215.5}
+                }
+            }"#,
+        )
+        .unwrap();
+        let parsed = parse_thumbs_reply(&with_tags);
+        assert_eq!(parsed.thumbs, vec![("ncm:song:1".into(), "https://img/1.jpg".into())]);
+        assert_eq!(parsed.tags.len(), 1);
+        assert_eq!(parsed.tags[0].0, "ncm:song:1");
+        assert_eq!(parsed.tags[0].1.album.as_deref(), Some("Alb"));
+        assert_eq!(parsed.tags[0].1.duration, Some(Duration::from_secs_f64(215.5)));
+
+        let legacy =
+            novaplayer_plugin_protocol::json::parse(r#"{"thumbs": {"ncm:song:2": "https://img/2.jpg"}}"#).unwrap();
+        let parsed = parse_thumbs_reply(&legacy);
+        assert_eq!(parsed.thumbs, vec![("ncm:song:2".into(), "https://img/2.jpg".into())]);
+        assert!(parsed.tags.is_empty());
+    }
+
+    #[test]
+    fn online_m3u8_without_album_fills_tags_on_row_read() {
+        demo();
+        let dir = std::env::temp_dir().join(format!("np-online-m3u8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("online.m3u8");
+        std::fs::write(&file, "#EXTM3U\n#EXTINF:123,Demo - Tone 1\ndemo:tone:440\n").unwrap();
+        let (songs, missing) = crate::library::read_m3u(&file);
+        assert_eq!(missing, 0);
+        assert_eq!(songs.len(), 1);
+        let mut s = songs[0].clone();
+        assert!(s.unread(), "online m3u8 entry without #EXTALB must remain unread");
+        assert_eq!(s.tags.album, None);
+
+        let (tags, _) = crate::library::index::row_for(&s.path, None, true);
+        let got = tags.expect("row_for(need_tags=true) must return plugin metadata tags");
+        assert_eq!(got.album.as_deref(), Some("Demo Album"));
+        s.tags.fill_from(&got);
+        assert_eq!(s.tags.album.as_deref(), Some("Demo Album"));
+        assert_eq!(s.tags.duration, Some(Duration::from_secs(123)), "#EXTINF duration must be preserved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn demo_registry() -> crate::plugins::registry::Registry {
+        let exe = crate::plugins::host::demo_plugin();
+        let dir = std::env::temp_dir().join(format!("np-client-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pdir = dir.join("t-client-demo");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::copy(&exe, pdir.join("demo.exe")).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            format!(
+                r#"{{ "id": "t-client-demo", "api": {}, "exec": "demo.exe", "concurrent": true,
+                     "provides": {{ "source": {{ "schemes": ["tcdemo"], "links": ["tcdemo", "demo.example"],
+                                                 "share": true, "song_links": true, "playlist_edit": true }} }} }}"#,
+                crate::plugins::registry::API
+            ),
+        )
+        .unwrap();
+        let mut reg = crate::plugins::registry::Registry::open(Some(dir));
+        reg.set_enabled("t-client-demo", true);
+        reg.settle();
+        reg
+    }
+
+    #[test]
+    fn share_song_links_and_playlist_edit_work_with_demo_plugin() {
+        demo();
+        crate::plugins::pcm::add_share_for_test("demo");
+        assert!(can_share(Path::new("demo:tone:440")));
+        assert!(!can_share(Path::new("D:\\Music\\a.flac")));
+        let shared = share(Path::new("demo:tone:440")).unwrap();
+        assert_eq!(shared, "https://demo.example/song/440");
+
+        let reg = demo_registry();
+        assert!(has_song_link_plugin(&reg));
+        assert_eq!(
+            song_plugin_for(&reg, "https://demo.example/song/440"),
+            Some(("t-client-demo".into(), "https://demo.example/song/440".into()))
+        );
+        assert_eq!(
+            song_plugin_for(&reg, "Check this song: https://demo.example/song/520 (cool!)"),
+            Some(("t-client-demo".into(), "https://demo.example/song/520".into()))
+        );
+        assert_eq!(
+            song_plugin_for(&reg, "link:https://demo.example/song/521"),
+            Some(("t-client-demo".into(), "https://demo.example/song/521".into()))
+        );
+        assert_eq!(
+            song_plugin_for(&reg, "Song(https://demo.example/song/522)!"),
+            Some(("t-client-demo".into(), "https://demo.example/song/522".into()))
+        );
+        assert_eq!(
+            song_plugin_for(&reg, "Titlehttps://demo.example/song/523"),
+            Some(("t-client-demo".into(), "https://demo.example/song/523".into()))
+        );
+        assert_eq!(
+            song_plugin_for(&reg, "HTTPS://demo.example/song/524"),
+            Some(("t-client-demo".into(), "HTTPS://demo.example/song/524".into()))
+        );
+        assert_eq!(song_plugin_for(&reg, "tcdemo:song:660"), Some(("t-client-demo".into(), "tcdemo:song:660".into())));
+        assert!(song_plugin_for(&reg, "https://other.example/song/1").is_none());
+
+        let acc = Accounts::default();
+        let song = fetch_song(&acc, "t-client-demo", "https://demo.example/song/440").unwrap();
+        assert_eq!(song.path, std::path::PathBuf::from("demo:tone:440"));
+        assert_eq!(song.name, "Tone 440");
+        assert!(song.probed);
+
+        assert_eq!(
+            editable_playlist(&reg, &crate::library::store::Origin::Link("tcdemo:3".into())),
+            Some(("t-client-demo".into(), "tcdemo:3".into()))
+        );
+        assert!(editable_playlist(&reg, &crate::library::store::Origin::Made).is_none());
+        edit_playlist(&acc, "t-client-demo", "tcdemo:3", true, &["demo:tone:440".into()]).unwrap();
+        edit_playlist(&acc, "t-client-demo", "tcdemo:3", false, &["demo:tone:440".into()]).unwrap();
+        assert!(edit_playlist(&acc, "t-client-demo", "demo:readonly", true, &["demo:tone:440".into()]).is_err());
+
+        crate::plugins::pcm::host().unregister("t-client-demo");
+        if let Some(root) = reg.root {
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 }
 

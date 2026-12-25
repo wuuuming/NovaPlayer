@@ -544,6 +544,14 @@ component InfoRow(label, value) {
   }
 }
 
+component InfoLocationRow(label, value) {
+  Row #row { width: 100%; align: start; gap: 16 * text_scale; hit: true;
+    Text { text: $label; type: body; fg: text-secondary; lines: 2; width: 112 * text_scale; shrink: 0; }
+    Text #value { text: $value; type: body-strong; fg: text-primary; lines: 3;
+                  grow: 1; shrink: 1; min-width: 48 * text_scale; }
+  }
+}
+
 component MenuItem(icon, label) {
   Row #item .menu-item { width: 100%;
     Icon #icon { icon: $icon; icon-size: 16 * text_scale; fg: text-primary; fg-disabled: text-disabled; fg-off: #00000000; }
@@ -584,6 +592,19 @@ component MenuEdit(icon, hint, action) {
     Icon #icon { icon: $icon; icon-size: 16 * text_scale; fg: text-primary; }
     Edit #edit { grow: 1; height: 28 * text_scale; padding: 0, 8 * text_scale; radius: 4; bg: bar-empty; fg: text-primary;
                  type: body; hint: $hint; on-edit: $action; }
+  }
+}
+
+// A flyout row that accepts a song link or share text, with an inline paste/clear button inside
+// the editor so pressing it keeps focus on the box.
+component MenuAddSong(icon, hint, action, btn_icon, btn_action, btn_label) {
+  Row #item .menu-item { width: 100%; bg-hover: none; bg-press: none;
+    Icon #icon { icon: $icon; icon-size: 16 * text_scale; fg: text-primary; }
+    Edit #edit { grow: 1; height: 28 * text_scale; padding: 0, 30 * text_scale, 0, 8 * text_scale; radius: 4; bg: bar-empty; fg: text-primary;
+                 type: body; hint: $hint; on-edit: $action;
+      Button #btn .ctl { right: 2 * text_scale; top: 2 * text_scale; width: 24 * text_scale; height: 24 * text_scale;
+                         icon: $btn_icon; icon-size: 12 * text_scale; fg: text-secondary; on-click: $btn_action; label: $btn_label; }
+    }
   }
 }
 

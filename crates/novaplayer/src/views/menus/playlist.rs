@@ -5,7 +5,15 @@ use novaui::dsl::Val;
 use novaui::*;
 
 pub fn open_playlist_menu(v: &mut Views, ui: &mut Ui, m: &Models, rename: Option<u32>) {
-    let menu = begin(v, ui, Kind::Playlist { rename_id: None });
+    build_playlist_menu(v, ui, m, rename, false);
+}
+
+pub fn open_playlist_menu_add_song(v: &mut Views, ui: &mut Ui, m: &Models) {
+    build_playlist_menu(v, ui, m, None, true);
+}
+
+fn build_playlist_menu(v: &mut Views, ui: &mut Ui, m: &Models, rename: Option<u32>, add_song: bool) {
+    let menu = begin(v, ui, Kind::Playlist { rename_id: None, add_song: false });
     let entries = m.lists.store.entries.clone();
     if entries.is_empty() {
         let _ = item(v, ui, menu, Icon::MusicNote1, &ui.t("lists.none", &[]), "", None, false, "m-none");
@@ -20,7 +28,7 @@ pub fn open_playlist_menu(v: &mut Views, ui: &mut Ui, m: &Models, rename: Option
                 let edit = v.doc.id("m-rename.edit");
                 ui.set_edit_text(edit, &e.name);
                 ui.set_focus(Some(edit));
-                if let Some(Kind::Playlist { rename_id }) = &mut v.menus.open {
+                if let Some(Kind::Playlist { rename_id, .. }) = &mut v.menus.open {
                     *rename_id = Some(e.id);
                 }
             }
@@ -45,6 +53,37 @@ pub fn open_playlist_menu(v: &mut Views, ui: &mut Ui, m: &Models, rename: Option
         item(v, ui, menu, Icon::ArrowImport, &ui.t("menu.add-songs", &[]), "", Some(Command::AddFiles), true, "m-is");
     let _ =
         item(v, ui, menu, Icon::ArrowImport, &ui.t("menu.add-folder", &[]), "", Some(Command::AddFolder), true, "m-if");
+    if add_song {
+        let args = [
+            Val::from(Icon::Link),
+            Val::Key("menu.add-online-song.hint".into()),
+            Val::Str(Command::OnlineSongInput.to_string()),
+            Val::from(Icon::ClipboardPaste),
+            Val::Str(Command::AddOnlineSongBtn.to_string()),
+            Val::Key("a11y.paste".into()),
+        ];
+        if let Ok(row) = v.doc.instantiate(ui, menu, None, "MenuAddSong", &args, "m-aos") {
+            let edit = v.doc.id("m-aos.edit");
+            ui.set_focus(Some(edit));
+            v.menus.reveal = Some((row, false));
+            if let Some(Kind::Playlist { add_song: a, .. }) = &mut v.menus.open {
+                *a = true;
+            }
+        }
+    } else {
+        let can_song = crate::plugins::client::has_song_link_plugin(&m.plugin.registry);
+        let _ = item(
+            v,
+            ui,
+            menu,
+            Icon::Link,
+            &ui.t("menu.add-online-song", &[]),
+            "",
+            Some(Command::AddOnlineSong),
+            can_song,
+            "m-aos",
+        );
+    }
     // A link copied to the clipboard, when an enabled plugin turns such links into playlists:
     // the row is enabled once the clipboard has answered (`show_link`).
     let _ = item(
@@ -88,9 +127,18 @@ pub(crate) fn show_link(v: &mut Views, ui: &mut Ui, m: &Models, text: Option<&st
     ui.tree.set_disabled(row, !can);
 }
 
+pub(crate) fn sync_add_song_btn(v: &mut Views, ui: &mut Ui, empty: bool) {
+    if let Some(btn) = v.doc.get("m-aos.btn") {
+        let (icon, label) = if empty { (Icon::ClipboardPaste, "a11y.paste") } else { (Icon::Dismiss, "a11y.clear") };
+        ui.tree.set_icon(btn, icon);
+        let text = ui.t(label, &[]);
+        ui.tree.set_semantics(btn, |s| s.label = Some(text));
+    }
+}
+
 pub(crate) fn finish_rename(p: &mut Player, ui: &mut Ui, text: &str) {
     let id = match &mut p.menus.open {
-        Some(Kind::Playlist { rename_id }) => rename_id.take(),
+        Some(Kind::Playlist { rename_id, .. }) => rename_id.take(),
         _ => None,
     };
     if let Some(id) = id {
